@@ -37,9 +37,13 @@ pub struct Countdown {
     name: String,
     kind: Kind,
     target_utc: Timestamp,
+    /// Time left while paused. The deadline and `target_utc` are stale then.
+    paused: Option<Duration>,
     finished: bool,
     /// The alarm for this expiry has already been stopped by the user.
     fired: bool,
+    /// When a snoozed alarm rings again, on the system clock.
+    snoozed_until: Option<Timestamp>,
 }
 
 impl Countdown {
@@ -52,8 +56,10 @@ impl Countdown {
                 deadline: now.mono + duration,
             },
             target_utc: now.utc.checked_add(duration).unwrap_or(Timestamp::MAX),
+            paused: None,
             finished: false,
             fired: false,
+            snoozed_until: None,
         }
     }
 
@@ -63,8 +69,10 @@ impl Countdown {
             name,
             kind: Kind::Date,
             target_utc,
+            paused: None,
             finished: false,
             fired: false,
+            snoozed_until: None,
         }
     }
 
@@ -93,8 +101,24 @@ impl Countdown {
             name,
             kind,
             target_utc,
+            paused: None,
             finished: finished || left.is_zero(),
             fired: fired && finished,
+            snoozed_until: None,
+        }
+    }
+
+    /// Turns a restored timer into a paused one with `left` to run.
+    pub fn restore_paused(&mut self, left: Duration) {
+        self.paused = Some(left);
+        self.finished = false;
+        self.fired = false;
+    }
+
+    /// Restores a pending snooze. One already over leaves the alarm ringing.
+    pub fn restore_snooze(&mut self, until: Timestamp, now: Now) {
+        if self.is_ringing() && until > now.utc {
+            self.snoozed_until = Some(until);
         }
     }
 
@@ -122,9 +146,27 @@ impl Countdown {
         self.finished
     }
 
-    /// Expired, and the user has not stopped its alarm yet.
+    /// Expired, and the user has neither stopped nor snoozed its alarm.
     pub fn is_ringing(&self) -> bool {
-        self.finished && !self.fired
+        self.finished && !self.fired && self.snoozed_until.is_none()
+    }
+
+    pub fn snoozed_until(&self) -> Option<Timestamp> {
+        self.snoozed_until
+    }
+
+    /// Stopped by the user, so it will not ring again.
+    pub fn is_fired(&self) -> bool {
+        self.fired
+    }
+
+    /// Silences the alarm for `delay`. Returns `false` if it was not ringing.
+    pub fn snooze(&mut self, now: Now, delay: Duration) -> bool {
+        let ringing = self.is_ringing();
+        if ringing {
+            self.snoozed_until = Some(now.utc.checked_add(delay).unwrap_or(Timestamp::MAX));
+        }
+        ringing
     }
 
     /// Stops the alarm. Returns `false` if it was not ringing.
@@ -138,14 +180,70 @@ impl Countdown {
         if self.finished {
             return Duration::ZERO;
         }
+        if let Some(left) = self.paused {
+            return left;
+        }
         match self.kind {
             Kind::Timer { deadline, .. } => deadline.saturating_duration_since(now.mono),
             Kind::Date => time_between(now.utc, self.target_utc),
         }
     }
 
-    /// Returns `true` only on the call that finds the countdown newly expired.
+    pub fn is_paused(&self) -> bool {
+        self.paused.is_some()
+    }
+
+    /// Freezes a running timer. Returns `false` if there is none to freeze.
+    pub fn pause(&mut self, now: Now) -> bool {
+        let left = self.remaining(now);
+        let running = matches!(self.kind, Kind::Timer { .. }) && self.paused.is_none();
+        if !running || left.is_zero() {
+            return false;
+        }
+        self.paused = Some(left);
+        true
+    }
+
+    /// Returns `false` if it was not paused.
+    pub fn resume(&mut self, now: Now) -> bool {
+        let Kind::Timer { duration, .. } = self.kind else {
+            return false;
+        };
+        let Some(left) = self.paused.take() else {
+            return false;
+        };
+        self.run_for(duration, left, now);
+        true
+    }
+
+    /// Runs a timer again for its whole duration. Returns `false` for a date.
+    pub fn restart(&mut self, now: Now) -> bool {
+        let Kind::Timer { duration, .. } = self.kind else {
+            return false;
+        };
+        self.paused = None;
+        self.finished = false;
+        self.fired = false;
+        self.snoozed_until = None;
+        self.run_for(duration, duration, now);
+        true
+    }
+
+    fn run_for(&mut self, duration: Duration, left: Duration, now: Now) {
+        self.kind = Kind::Timer {
+            duration,
+            deadline: now.mono + left,
+        };
+        self.target_utc = now.utc.checked_add(left).unwrap_or(Timestamp::MAX);
+    }
+
+    /// Returns `true` only on the call that finds the countdown newly expired,
+    /// or its snooze over.
     pub fn poll_expired(&mut self, now: Now) -> bool {
+        if self.snoozed_until.is_some_and(|until| until <= now.utc) {
+            self.snoozed_until = None;
+            return true;
+        }
         let expired_now = !self.finished && self.remaining(now).is_zero();
         self.finished |= expired_now;
         expired_now
@@ -255,5 +353,115 @@ mod tests {
 
         assert!(date.is_finished());
         assert!(!date.is_ringing());
+    }
+
+    #[test]
+    fn pause_freezes_remaining() {
+        let start = start();
+        let mut timer = Countdown::timer(1, "Pasta".into(), MINUTE, start);
+
+        assert!(timer.pause(later(start, 10, 10)));
+
+        assert!(timer.is_paused());
+        assert_eq!(
+            timer.remaining(later(start, 500, 500)),
+            Duration::from_secs(50)
+        );
+        assert!(!timer.pause(later(start, 20, 20)), "already paused");
+    }
+
+    #[test]
+    fn resume_continues_from_remaining() {
+        let start = start();
+        let mut timer = Countdown::timer(1, "Pasta".into(), MINUTE, start);
+        assert!(!timer.resume(start), "nothing to resume");
+        timer.pause(later(start, 10, 10));
+
+        assert!(timer.resume(later(start, 100, 100)));
+
+        assert!(!timer.is_paused());
+        assert_eq!(
+            timer.remaining(later(start, 120, 120)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(timer.target_utc(), start.utc + Duration::from_secs(150));
+    }
+
+    #[test]
+    fn restart_runs_full_duration_and_clears_alarm() {
+        let start = start();
+        let mut timer = Countdown::timer(1, "Pasta".into(), MINUTE, start);
+        timer.poll_expired(later(start, 60, 60));
+
+        assert!(timer.restart(later(start, 70, 70)));
+
+        assert!(!timer.is_finished());
+        assert!(!timer.is_ringing());
+        assert_eq!(timer.remaining(later(start, 70, 70)), MINUTE);
+
+        timer.pause(later(start, 80, 80));
+        assert!(timer.restart(later(start, 90, 90)));
+        assert!(!timer.is_paused());
+        assert_eq!(timer.remaining(later(start, 90, 90)), MINUTE);
+    }
+
+    #[test]
+    fn date_cannot_be_paused() {
+        let start = start();
+        let mut date = Countdown::date(1, "Viaje".into(), start.utc + MINUTE);
+
+        assert!(!date.pause(start));
+        assert!(!date.restart(start));
+        assert!(!date.is_paused());
+    }
+
+    fn expired_timer(start: Now) -> Countdown {
+        let mut timer = Countdown::timer(1, "Pasta".into(), MINUTE, start);
+        timer.poll_expired(later(start, 60, 60));
+        timer
+    }
+
+    #[test]
+    fn snooze_silences_until_due() {
+        let start = start();
+        let mut timer = expired_timer(start);
+
+        assert!(timer.snooze(later(start, 70, 70), 5 * MINUTE));
+
+        assert!(!timer.is_ringing());
+        assert!(timer.is_finished());
+        assert_eq!(
+            timer.snoozed_until(),
+            Some(start.utc + Duration::from_secs(370))
+        );
+        assert!(!timer.poll_expired(later(start, 369, 369)));
+        assert!(!timer.snooze(later(start, 80, 80), MINUTE), "not ringing");
+    }
+
+    #[test]
+    fn snooze_expiry_rings_again() {
+        let start = start();
+        let mut timer = expired_timer(start);
+        timer.snooze(later(start, 60, 60), MINUTE);
+
+        assert!(timer.poll_expired(later(start, 120, 120)));
+
+        assert!(timer.is_ringing());
+        assert_eq!(timer.snoozed_until(), None);
+        assert!(!timer.poll_expired(later(start, 121, 121)));
+    }
+
+    #[test]
+    fn dismiss_clears_snooze() {
+        let start = start();
+        let mut timer = expired_timer(start);
+        timer.snooze(later(start, 60, 60), MINUTE);
+        assert!(!timer.dismiss(), "silent while snoozed");
+        timer.poll_expired(later(start, 120, 120));
+
+        assert!(timer.dismiss());
+
+        assert_eq!(timer.snoozed_until(), None);
+        assert!(!timer.poll_expired(later(start, 600, 600)));
     }
 }

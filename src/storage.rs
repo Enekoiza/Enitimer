@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::countdown::{Countdown, Kind, Now};
 use crate::domain::list::Countdowns;
-use crate::domain::window::{Mode, NormalPlacement, Position, Preferences};
+use crate::domain::window::{Mode, NormalPlacement, Position, Preferences, SnoozeMinutes};
 
 const VERSION: u32 = 1;
 
@@ -25,6 +25,8 @@ struct Document {
     countdowns: Vec<Record>,
     #[serde(default)]
     window: WindowRecord,
+    #[serde(default)]
+    snooze_minutes: Option<u32>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -50,6 +52,12 @@ struct Record {
     /// Missing in files from before alarms existed.
     #[serde(default)]
     fired: Option<bool>,
+    /// Only while paused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remaining_secs: Option<u64>,
+    /// Only while snoozed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snoozed_until: Option<Timestamp>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +71,7 @@ enum RecordKind {
 #[serde(rename_all = "snake_case")]
 enum State {
     Running,
+    Paused,
     Finished,
 }
 
@@ -119,6 +128,7 @@ impl Storage {
             version: VERSION,
             countdowns: countdowns.items().iter().map(record).collect(),
             window: window_record(window),
+            snooze_minutes: Some(window.snooze.get()),
         };
         let json = serde_json::to_vec_pretty(&document)?;
 
@@ -178,30 +188,45 @@ fn parse(bytes: &[u8], now: Now) -> Result<Loaded, LoadWarning> {
     let items = document
         .countdowns
         .into_iter()
-        .map(|record| {
-            let duration = match record.kind {
-                RecordKind::Timer { duration_secs } => Some(Duration::from_secs(duration_secs)),
-                RecordKind::Date => None,
-            };
-            let finished = matches!(record.state, State::Finished);
-            Countdown::restore(
-                record.id,
-                record.name,
-                duration,
-                record.target_utc,
-                finished,
-                // Without the field, a finished countdown had already notified.
-                record.fired.unwrap_or(finished),
-                now,
-            )
-        })
-        .collect();
+        .map(|record| countdown(record, now))
+        .collect::<Result<_, _>>()?;
+    let mut window = preferences(document.window);
+    window.snooze = document
+        .snooze_minutes
+        .map_or_else(SnoozeMinutes::default, SnoozeMinutes::new);
 
     Ok(Loaded {
         countdowns: Countdowns::from_items(items),
-        window: preferences(document.window),
+        window,
         warning: None,
     })
+}
+
+fn countdown(record: Record, now: Now) -> Result<Countdown, LoadWarning> {
+    let duration = match record.kind {
+        RecordKind::Timer { duration_secs } => Some(Duration::from_secs(duration_secs)),
+        RecordKind::Date => None,
+    };
+    let finished = matches!(record.state, State::Finished);
+    let mut countdown = Countdown::restore(
+        record.id,
+        record.name,
+        duration,
+        record.target_utc,
+        finished,
+        // Without the field, a finished countdown had already notified.
+        record.fired.unwrap_or(finished),
+        now,
+    );
+    if matches!(record.state, State::Paused) {
+        let (Some(_), Some(left)) = (duration, record.remaining_secs) else {
+            return Err(LoadWarning::Corrupt);
+        };
+        countdown.restore_paused(Duration::from_secs(left));
+    } else if let Some(until) = record.snoozed_until {
+        countdown.restore_snooze(until, now);
+    }
+    Ok(countdown)
 }
 
 fn preferences(record: WindowRecord) -> Preferences {
@@ -223,6 +248,7 @@ fn preferences(record: WindowRecord) -> Preferences {
             points,
             pixels_per_point: valid_scale(record.widget_pixels_per_point),
         }),
+        snooze: SnoozeMinutes::default(),
     }
 }
 
@@ -256,11 +282,19 @@ fn record(countdown: &Countdown) -> Record {
         },
         state: if countdown.is_finished() {
             State::Finished
+        } else if countdown.is_paused() {
+            State::Paused
         } else {
             State::Running
         },
         target_utc: countdown.target_utc(),
-        fired: Some(countdown.is_finished() && !countdown.is_ringing()),
+        fired: Some(countdown.is_fired()),
+        remaining_secs: countdown.is_paused().then(|| {
+            // Rounded up, so that a paused timer never comes back at zero.
+            let left = countdown.remaining(Now::read());
+            left.as_secs() + u64::from(left.subsec_nanos() > 0)
+        }),
+        snoozed_until: countdown.snoozed_until(),
     }
 }
 
@@ -271,7 +305,7 @@ pub mod tests {
     use super::*;
     use crate::domain::countdown::Countdown;
     use crate::domain::list::Spec;
-    use crate::domain::window::{Mode, NormalPlacement, Position};
+    use crate::domain::window::{Mode, NormalPlacement, Position, SnoozeMinutes};
 
     /// A directory of its own for each test, removed on drop.
     pub struct TempDir(PathBuf);
@@ -532,6 +566,7 @@ pub mod tests {
                 maximised: true,
             },
             widget: Some(Position::new([1500.0, 40.0], 2.0)),
+            snooze: SnoozeMinutes::default(),
         };
 
         storage.save(&sample(start()), &prefs).unwrap();
@@ -568,5 +603,90 @@ pub mod tests {
         };
         assert_eq!(loaded.window.normal.position, unscaled([100.0, 80.0]));
         assert_eq!(loaded.window.widget, unscaled([1500.0, 40.0]));
+    }
+
+    #[test]
+    fn round_trips_paused() {
+        let dir = TempDir::new("paused");
+        let storage = Storage::new(dir.file());
+        let start = start();
+        let mut list = sample(start);
+        list.pause(1, later(start, 100));
+
+        storage.save(&list, &Preferences::default()).unwrap();
+        let loaded = storage.load(later(start, 5_000)).countdowns;
+
+        let timer = loaded.get(1).unwrap();
+        assert!(timer.is_paused());
+        assert!(!timer.is_finished());
+        assert_eq!(
+            timer.remaining(later(start, 9_000)),
+            Duration::from_secs(500)
+        );
+    }
+
+    #[test]
+    fn round_trips_snoozed() {
+        let dir = TempDir::new("snoozed");
+        let storage = Storage::new(dir.file());
+        let start = start();
+        let mut list = sample(start);
+        list.poll_expired(later(start, 600));
+        list.snooze_ringing(later(start, 600), Duration::from_secs(300));
+
+        storage.save(&list, &Preferences::default()).unwrap();
+        let mut loaded = storage.load(later(start, 700)).countdowns;
+
+        assert!(loaded.ringing().is_empty());
+        assert_eq!(
+            loaded.get(1).unwrap().snoozed_until(),
+            Some(later(start, 900).utc)
+        );
+        assert_eq!(loaded.poll_expired(later(start, 900)), [1]);
+    }
+
+    #[test]
+    fn snooze_expired_while_closed_loads_ringing() {
+        let dir = TempDir::new("snooze-closed");
+        let storage = Storage::new(dir.file());
+        let start = start();
+        let mut list = sample(start);
+        list.poll_expired(later(start, 600));
+        list.snooze_ringing(later(start, 600), Duration::from_secs(300));
+        storage.save(&list, &Preferences::default()).unwrap();
+
+        let loaded = storage.load(later(start, 1_000)).countdowns;
+
+        assert_eq!(loaded.ringing().len(), 1);
+        assert_eq!(loaded.get(1).unwrap().snoozed_until(), None);
+    }
+
+    #[test]
+    fn round_trips_snooze_minutes() {
+        let dir = TempDir::new("snooze-minutes");
+        let storage = Storage::new(dir.file());
+        let prefs = Preferences {
+            snooze: SnoozeMinutes::new(15),
+            ..Default::default()
+        };
+
+        storage.save(&sample(start()), &prefs).unwrap();
+
+        assert_eq!(storage.load(start()).window.snooze.get(), 15);
+    }
+
+    #[test]
+    fn v02_file_loads_with_defaults() {
+        let dir = TempDir::new("v02");
+        let old = r#"{"version":1,"countdowns":[{"id":1,"name":"Pasta","kind":"timer",
+            "duration_secs":600,"state":"running","target_utc":"2026-01-01T10:05:00Z",
+            "fired":false}],"window":{"widget_mode":true}}"#;
+        fs::write(dir.file(), old).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        assert!(!loaded.countdowns.get(1).unwrap().is_paused());
+        assert_eq!(loaded.window.snooze.get(), 5);
     }
 }
