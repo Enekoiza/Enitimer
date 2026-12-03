@@ -21,8 +21,10 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([420.0, 560.0])
-            .with_min_inner_size([360.0, 480.0]),
+            .with_inner_size(ui::mode::NORMAL_SIZE)
+            .with_min_inner_size(ui::mode::NORMAL_MIN_SIZE)
+            // Needed for the widget's rounded corners; it cannot be changed later.
+            .with_transparent(true),
         ..Default::default()
     };
 
