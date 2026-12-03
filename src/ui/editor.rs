@@ -23,7 +23,9 @@ pub struct Editor {
     pub hour: i8,
     pub minute: i8,
     pub error: Option<DraftError>,
-    pub focus_name: bool,
+    /// True until the form is first drawn: the name gets focus then, and Enter
+    /// is ignored because it may be the key press that opened the editor.
+    pub just_opened: bool,
 }
 
 impl Editor {
@@ -45,7 +47,7 @@ impl Editor {
             hour: local.hour(),
             minute: local.minute(),
             error: None,
-            focus_name: true,
+            just_opened: true,
         }
     }
 

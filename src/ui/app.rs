@@ -77,6 +77,7 @@ impl App {
         let Some(editor) = &mut self.editor else {
             return;
         };
+        let just_opened = editor.just_opened;
 
         let mut accept = false;
         let mut cancel = false;
@@ -102,9 +103,9 @@ impl App {
                     .char_limit(60)
                     .desired_width(f32::INFINITY),
             );
-            if editor.focus_name {
+            if editor.just_opened {
                 name.request_focus();
-                editor.focus_name = false;
+                editor.just_opened = false;
             }
 
             if editor.is_date {
@@ -159,7 +160,8 @@ impl App {
             });
         });
 
-        accept |= ctx.input(|input| input.key_pressed(Key::Enter));
+        // Enter on a focused button that opened the editor must not also accept it.
+        accept |= !just_opened && ctx.input(|input| input.key_pressed(Key::Enter));
 
         if cancel || modal.should_close() {
             self.editor = None;
@@ -291,5 +293,93 @@ fn until_next_second(remaining: Duration) -> Duration {
     match remaining.subsec_nanos() {
         0 => Duration::from_secs(1),
         nanos => Duration::from_nanos(nanos.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui::{Event, Modifiers, RawInput};
+
+    use super::*;
+    use crate::domain::draft::Draft;
+
+    /// Without a storage path, nothing is written to disk.
+    fn app() -> App {
+        App {
+            state: AppState::load(None, Now::read()),
+            scheduler: Scheduler::spawn(|| {}),
+            zone: TimeZone::UTC,
+            editor: None,
+        }
+    }
+
+    fn enter() -> RawInput {
+        RawInput {
+            events: vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn frame(ctx: &egui::Context, app: &mut App, input: RawInput) {
+        ctx.run_pass(input, |ctx| app.form(ctx))
+            .drop_without_applying_deltas();
+    }
+
+    fn names(app: &App) -> Vec<&str> {
+        app.state
+            .countdowns()
+            .items()
+            .iter()
+            .map(Countdown::name)
+            .collect()
+    }
+
+    #[test]
+    fn enter_that_opens_the_editor_does_not_accept_it() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.editor = Some(Editor::new(Now::read().utc, &app.zone));
+
+        frame(&ctx, &mut app, enter());
+
+        assert!(app.editor.is_some());
+        assert!(names(&app).is_empty());
+
+        app.editor.as_mut().unwrap().name = "Pasta".into();
+        frame(&ctx, &mut app, enter());
+
+        assert!(app.editor.is_none());
+        assert_eq!(names(&app), ["Pasta"]);
+    }
+
+    #[test]
+    fn enter_that_opens_an_existing_countdown_does_not_save_it() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let draft = Draft::Timer {
+            name: "Pasta".into(),
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+        };
+        app.state.create(&draft, Now::read(), &app.zone).unwrap();
+        let countdown = &app.state.countdowns().items()[0];
+        app.editor = Some(Editor::edit(countdown, &app.zone));
+
+        frame(&ctx, &mut app, enter());
+
+        assert!(app.editor.is_some());
+
+        app.editor.as_mut().unwrap().name = "Arroz".into();
+        frame(&ctx, &mut app, enter());
+
+        assert!(app.editor.is_none());
+        assert_eq!(names(&app), ["Arroz"]);
     }
 }
