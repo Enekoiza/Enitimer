@@ -65,7 +65,12 @@ fn row(ui: &mut egui::Ui, countdown: &Countdown, now: Now) {
     let size = vec2(ui.available_width(), WIDGET_ROW);
     ui.allocate_ui(size, |ui| {
         ui.set_min_size(size);
-        ui.add(Label::new(RichText::new(countdown.name()).size(13.0)).truncate());
+        let name = if countdown.is_paused() {
+            format!("{} · en pausa", countdown.name())
+        } else {
+            countdown.name().to_owned()
+        };
+        ui.add(Label::new(RichText::new(name).size(13.0)).truncate());
         ui.label(remaining_text(ui, countdown, now).size(24.0));
     });
 }
