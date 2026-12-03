@@ -87,6 +87,21 @@ impl Countdowns {
             .collect()
     }
 
+    /// Countdowns whose alarm is pending, the oldest expiry first.
+    pub fn ringing(&self) -> Vec<&Countdown> {
+        let mut ringing: Vec<&Countdown> =
+            self.items.iter().filter(|item| item.is_ringing()).collect();
+        ringing.sort_by_key(|item| item.target_utc());
+        ringing
+    }
+
+    /// Stops every pending alarm. Returns `false` if there was none.
+    pub fn dismiss_ringing(&mut self) -> bool {
+        self.items
+            .iter_mut()
+            .fold(false, |any, item| item.dismiss() | any)
+    }
+
     pub fn next_deadlines(&self) -> Deadlines {
         let pending = || self.items.iter().filter(|item| !item.is_finished());
 
@@ -240,5 +255,49 @@ mod tests {
         list.poll_expired(later(start, 300));
 
         assert_eq!(list.next_deadlines(), Deadlines::default());
+    }
+
+    #[test]
+    fn ringing_lists_oldest_first() {
+        let start = start();
+        let mut list = Countdowns::default();
+        list.add(timer("second", 20), start);
+        list.add(timer("first", 10), start);
+        list.add(timer("pending", 300), start);
+
+        list.poll_expired(later(start, 30));
+
+        let ringing: Vec<&str> = list.ringing().into_iter().map(Countdown::name).collect();
+        assert_eq!(ringing, ["first", "second"]);
+    }
+
+    #[test]
+    fn dismiss_all_silences_every_alarm() {
+        let start = start();
+        let mut list = Countdowns::default();
+        list.add(timer("a", 10), start);
+        list.add(timer("b", 20), start);
+        list.add(timer("pending", 300), start);
+        list.poll_expired(later(start, 30));
+
+        assert!(list.dismiss_ringing());
+
+        assert!(list.ringing().is_empty());
+        assert!(!list.dismiss_ringing());
+        assert!(!list.get(3).unwrap().is_finished());
+    }
+
+    #[test]
+    fn editing_the_target_clears_the_alarm() {
+        let start = start();
+        let mut list = Countdowns::default();
+        let id = list.add(timer("Pasta", 10), start);
+        list.poll_expired(later(start, 10));
+
+        list.edit(id, timer("Rice", 10), later(start, 11));
+        assert_eq!(list.ringing().len(), 1, "renaming keeps the alarm");
+
+        list.edit(id, timer("Rice", 20), later(start, 12));
+        assert!(list.ringing().is_empty());
     }
 }

@@ -7,10 +7,12 @@ use jiff::tz::TimeZone;
 use crate::domain::countdown::{Countdown, Now};
 use crate::domain::draft::{Draft, DraftError};
 use crate::domain::list::Countdowns;
+use crate::domain::window::{Mode, Preferences};
 use crate::storage::{LoadWarning, Storage};
 
 pub struct AppState {
     countdowns: Countdowns,
+    window: Preferences,
     /// `None` when saving would be impossible or would destroy a file.
     storage: Option<Storage>,
     pending_delete: Option<u64>,
@@ -23,6 +25,7 @@ impl AppState {
         let Some(storage) = path.map(Storage::new) else {
             return Self::new(
                 Countdowns::default(),
+                Preferences::default(),
                 None,
                 Some("No se encuentra %APPDATA%: los cambios no se guardarán."),
             );
@@ -41,16 +44,18 @@ impl AppState {
         });
         let storage = (loaded.warning != Some(LoadWarning::Unreadable)).then_some(storage);
 
-        Self::new(loaded.countdowns, storage, message)
+        Self::new(loaded.countdowns, loaded.window, storage, message)
     }
 
     fn new(
         countdowns: Countdowns,
+        window: Preferences,
         storage: Option<Storage>,
         load_message: Option<&'static str>,
     ) -> Self {
         Self {
             countdowns,
+            window,
             storage,
             pending_delete: None,
             load_message,
@@ -118,10 +123,37 @@ impl AppState {
         expired
     }
 
+    /// Stops every pending alarm.
+    pub fn stop_alarm(&mut self) {
+        if self.countdowns.dismiss_ringing() {
+            self.save();
+        }
+    }
+
+    pub fn window(&self) -> Preferences {
+        self.window
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        if self.window.mode != mode {
+            self.window.mode = mode;
+            self.save();
+        }
+    }
+
+    /// Keeps the placement in memory; `save_window` writes it once it settles.
+    pub fn set_window(&mut self, window: Preferences) {
+        self.window = window;
+    }
+
+    pub fn save_window(&mut self) {
+        self.save();
+    }
+
     fn save(&mut self) {
         if let Some(storage) = &self.storage {
             self.save_message = storage
-                .save(&self.countdowns)
+                .save(&self.countdowns, &self.window)
                 .err()
                 .map(|_| "No se han podido guardar los cambios.");
         }
@@ -135,6 +167,7 @@ mod tests {
 
     use super::*;
     use crate::domain::countdown::Countdown;
+    use crate::domain::window::{Mode, Position};
     use crate::storage::tests::TempDir;
 
     fn start() -> Now {
@@ -265,5 +298,50 @@ mod tests {
 
         assert!(state.message().is_some());
         assert!(dir.file().is_dir());
+    }
+
+    #[test]
+    fn stop_alarm_saves() {
+        let dir = TempDir::new("stop-alarm");
+        let mut state = state_in(&dir);
+        create(&mut state, "Pasta");
+        let expired = Now {
+            mono: Instant::now() + Duration::from_secs(120),
+            utc: start().utc + Duration::from_secs(120),
+        };
+        state.tick(expired);
+        assert_eq!(state.countdowns().ringing().len(), 1);
+
+        state.stop_alarm();
+
+        assert!(state.countdowns().ringing().is_empty());
+        assert!(state_in(&dir).countdowns().ringing().is_empty());
+    }
+
+    #[test]
+    fn mode_change_saves() {
+        let dir = TempDir::new("mode");
+        let mut state = state_in(&dir);
+
+        state.set_mode(Mode::Widget);
+
+        assert_eq!(state_in(&dir).window().mode, Mode::Widget);
+    }
+
+    #[test]
+    fn window_placement_is_saved_on_request() {
+        let dir = TempDir::new("placement");
+        let mut state = state_in(&dir);
+        let mut window = state.window();
+        window.widget = Some(Position::new([10.0, 20.0], 1.0));
+
+        state.set_window(window);
+        assert_eq!(state_in(&dir).window().widget, None);
+        state.save_window();
+
+        assert_eq!(
+            state_in(&dir).window().widget,
+            Some(Position::new([10.0, 20.0], 1.0))
+        );
     }
 }

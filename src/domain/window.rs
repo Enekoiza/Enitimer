@@ -1,0 +1,127 @@
+//! How and where the user left the window. Positions and sizes are in logical
+//! points, as `[x, y]`; positions also carry the scale of their monitor.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Normal,
+    Widget,
+}
+
+/// A window's top-left corner in logical points, with the pixels per point
+/// of the monitor it was on, which fixes where it is in physical pixels.
+/// The scale is `None` for positions saved before it was recorded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Position {
+    pub points: [f32; 2],
+    pub pixels_per_point: Option<f32>,
+}
+
+impl Position {
+    pub fn new(points: [f32; 2], pixels_per_point: f32) -> Self {
+        Self {
+            points,
+            pixels_per_point: Some(pixels_per_point),
+        }
+    }
+
+    /// Physical pixels; `current` stands in for an unrecorded scale.
+    pub fn pixels(self, current: f32) -> [f32; 2] {
+        let scale = self.pixels_per_point.unwrap_or(current);
+        self.points.map(|point| point * scale)
+    }
+
+    /// The same physical place in points of a window whose scale is `current`.
+    pub fn points_at(self, current: f32) -> [f32; 2] {
+        match self.pixels_per_point {
+            Some(scale) => self.points.map(|point| point * scale / current),
+            None => self.points,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NormalPlacement {
+    pub position: Option<Position>,
+    pub size: Option<[f32; 2]>,
+    pub maximised: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Preferences {
+    pub mode: Mode,
+    pub normal: NormalPlacement,
+    /// The widget's position; its size follows its content.
+    pub widget: Option<Position>,
+}
+
+impl Preferences {
+    /// Forgets positions that would leave the window out of reach, for example
+    /// after a monitor is unplugged. `visible` receives physical pixels;
+    /// `pixels_per_point` is used for positions without a recorded scale.
+    pub fn discard_offscreen(&mut self, pixels_per_point: f32, visible: impl Fn([f32; 2]) -> bool) {
+        let reachable = |position: &Position| visible(position.pixels(pixels_per_point));
+        self.normal.position = self.normal.position.filter(reachable);
+        self.widget = self.widget.filter(reachable);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offscreen_position_is_discarded() {
+        let mut prefs = Preferences {
+            mode: Mode::Widget,
+            normal: NormalPlacement {
+                position: Some(Position::new([-5000.0, 0.0], 1.0)),
+                size: Some([500.0, 600.0]),
+                maximised: false,
+            },
+            widget: Some(Position::new([100.0, 100.0], 1.0)),
+        };
+
+        prefs.discard_offscreen(1.0, |p| p[0] >= 0.0);
+
+        assert_eq!(prefs.normal.position, None);
+        assert_eq!(prefs.normal.size, Some([500.0, 600.0]));
+        assert_eq!(prefs.widget, Some(Position::new([100.0, 100.0], 1.0)));
+    }
+
+    #[test]
+    fn offscreen_check_uses_the_recorded_scale() {
+        let unscaled = Position {
+            points: [1000.0, 0.0],
+            pixels_per_point: None,
+        };
+        let mut prefs = Preferences {
+            mode: Mode::Widget,
+            normal: NormalPlacement {
+                position: Some(unscaled),
+                size: None,
+                maximised: false,
+            },
+            widget: Some(Position::new([1000.0, 0.0], 2.0)),
+        };
+
+        prefs.discard_offscreen(1.0, |[x, _]| x < 1500.0);
+
+        assert_eq!(prefs.widget, None, "2000 px");
+        assert_eq!(prefs.normal.position, Some(unscaled));
+    }
+
+    #[test]
+    fn position_keeps_its_physical_place() {
+        let position = Position::new([1000.0, 500.0], 2.0);
+
+        assert_eq!(position.points_at(1.0), [2000.0, 1000.0]);
+        assert_eq!(position.points_at(2.0), [1000.0, 500.0]);
+
+        let unscaled = Position {
+            pixels_per_point: None,
+            ..position
+        };
+        assert_eq!(unscaled.points_at(1.5), [1000.0, 500.0]);
+    }
+}

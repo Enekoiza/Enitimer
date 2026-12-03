@@ -1,22 +1,30 @@
-//! The normal window: list of countdowns, form and delete confirmation.
+//! Connects the state to the window: which view is shown, the alarm and the
+//! normal window with its list, form and delete confirmation.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, DragValue, Id, Key, Layout, Modal, RichText, ScrollArea, TextEdit,
-    UserAttentionType, ViewportCommand,
+    self, Align, Button, DragValue, Id, Key, Layout, Modal, Pos2, Rect, RichText, ScrollArea,
+    TextEdit, UserAttentionType, ViewportCommand,
 };
 use jiff::tz::TimeZone;
 
+use crate::alarm::Alarm;
 use crate::domain::countdown::{Countdown, Now};
-use crate::domain::format::format_remaining;
+use crate::domain::window::Mode;
+use crate::platform;
 use crate::scheduler::Scheduler;
 use crate::storage::Storage;
 use crate::ui::editor::Editor;
+use crate::ui::mode::{self, Settle, View};
 use crate::ui::state::AppState;
+use crate::ui::widget::{self, WidgetAction};
+use crate::ui::{alert, remaining_text};
 
-/// Countdowns with less than this left are highlighted.
-const ABOUT_TO_EXPIRE: Duration = Duration::from_secs(60);
+/// How often the session lock is checked while an alarm is pending.
+const ALARM_POLL: Duration = Duration::from_secs(1);
+/// After changing view the window still reports its old shape for a moment.
+const RESHAPE_GRACE: Duration = Duration::from_millis(500);
 
 enum Action {
     Edit(u64),
@@ -26,8 +34,18 @@ enum Action {
 pub struct App {
     state: AppState,
     scheduler: Scheduler,
+    alarm: Alarm,
+    is_locked: Box<dyn Fn() -> bool>,
     zone: TimeZone,
     editor: Option<Editor>,
+    /// `None` until the first frame.
+    view: Option<View>,
+    /// Placements reported before this belong to the previous view.
+    observe_from: Option<Instant>,
+    settle: Settle,
+    /// Where the window last was while not minimised, in physical pixels; tells
+    /// which monitor it is on.
+    last_outer_px: Option<[i32; 4]>,
 }
 
 impl App {
@@ -35,17 +53,185 @@ impl App {
         ctx.set_theme(egui::Theme::Dark);
 
         let waker = ctx.clone();
+        Self::with(
+            AppState::load(Storage::default_path(), Now::read()),
+            Scheduler::spawn(move || waker.request_repaint()),
+            Alarm::new(Box::new(platform::SystemSound)),
+            Box::new(platform::is_session_locked),
+            TimeZone::system(),
+        )
+    }
+
+    fn with(
+        state: AppState,
+        scheduler: Scheduler,
+        alarm: Alarm,
+        is_locked: Box<dyn Fn() -> bool>,
+        zone: TimeZone,
+    ) -> Self {
         Self {
-            state: AppState::load(Storage::default_path(), Now::read()),
-            scheduler: Scheduler::spawn(move || waker.request_repaint()),
-            zone: TimeZone::system(),
+            state,
+            scheduler,
+            alarm,
+            is_locked,
+            zone,
             editor: None,
+            view: None,
+            observe_from: None,
+            settle: Settle::default(),
+            last_outer_px: None,
         }
     }
 
     fn schedule(&mut self) {
         self.scheduler
             .schedule(self.state.countdowns().next_deadlines());
+    }
+
+    fn pin(&mut self) {
+        self.state.set_mode(Mode::Widget);
+    }
+
+    /// Everything that does not draw. Returns when it needs to run again.
+    fn update(&mut self, ctx: &egui::Context, now: Now) -> Option<Duration> {
+        if self.view.is_none() {
+            self.discard_offscreen(ctx.pixels_per_point());
+        }
+
+        let expired = self.state.tick(now);
+        let ringing = !self.state.countdowns().ringing().is_empty();
+        self.remember_outer(ctx);
+        let changed = self.show_view(ctx, mode::view(self.state.window().mode, ringing), now);
+        if self.view == Some(View::Alert) && (changed || expired) {
+            bring_to_front(ctx);
+        }
+
+        let locked = ringing && (self.is_locked)();
+        self.alarm.update(ringing, locked);
+        self.track_placement(ctx, now);
+        self.schedule();
+
+        ringing
+            .then_some(ALARM_POLL)
+            .into_iter()
+            .chain(self.settle.wait(now.mono))
+            .min()
+    }
+
+    fn discard_offscreen(&mut self, pixels_per_point: f32) {
+        let mut window = self.state.window();
+        // Each position is checked at the scale of the monitor it was saved on;
+        // whole pixels are all the precision needed here.
+        window.discard_offscreen(pixels_per_point, |[x, y]| {
+            platform::is_on_screen(x.round() as i32, y.round() as i32)
+        });
+        self.state.set_window(window);
+    }
+
+    fn remember_outer(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        // There is no rectangle while minimised, so the last known one is kept.
+        if let Some(rect) = ctx.input(|input| input.viewport().outer_rect) {
+            let px = rect * ppp;
+            self.last_outer_px = Some([
+                px.min.x.round() as i32,
+                px.min.y.round() as i32,
+                px.max.x.round() as i32,
+                px.max.y.round() as i32,
+            ]);
+        }
+    }
+
+    /// Reshapes the window if `target` is not what it shows. Returns whether it
+    /// did.
+    fn show_view(&mut self, ctx: &egui::Context, target: View, now: Now) -> bool {
+        if self.view == Some(target) {
+            return false;
+        }
+        let ppp = ctx.pixels_per_point();
+        let area = platform::work_area(self.last_outer_px)
+            .map(|px| mode::area_in_points(px, ppp))
+            .or_else(|| {
+                ctx.input(|input| input.viewport().monitor_size)
+                    .map(|size| Rect::from_min_size(Pos2::ZERO, size))
+            });
+        let height = mode::widget_height(self.state.countdowns().items().len(), area);
+        for command in mode::commands(self.view, target, &self.state.window(), area, height, ppp) {
+            ctx.send_viewport_cmd(command);
+        }
+        self.view = Some(target);
+        self.observe_from = Some(now.mono + RESHAPE_GRACE);
+        true
+    }
+
+    fn track_placement(&mut self, ctx: &egui::Context, now: Now) {
+        let Some(view) = self.view else {
+            return;
+        };
+        if self.observe_from.is_none_or(|from| now.mono >= from) {
+            let mut window = self.state.window();
+            ctx.input(|input| {
+                mode::observe(&mut window, view, input.viewport(), input.pixels_per_point)
+            });
+            if window != self.state.window() {
+                self.state.set_window(window);
+                self.settle.changed(now.mono);
+            }
+        }
+        if self.settle.is_due(now.mono) {
+            self.state.save_window();
+        }
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui, now: Now) {
+        match self.view.unwrap_or(View::Normal) {
+            View::Normal => self.normal(ui, now),
+            View::Widget => self.widget(ui, now),
+            View::Alert => {
+                if alert::show(ui, &self.state.countdowns().ringing(), now) {
+                    self.state.stop_alarm();
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
+
+    fn normal(&mut self, ui: &mut egui::Ui, now: Now) {
+        let ctx = ui.ctx().clone();
+
+        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.horizontal(|ui| {
+                if ui.add(Button::new("Nuevo")).clicked() {
+                    self.editor = Some(Editor::new(now.utc, &self.zone));
+                }
+                if ui.add(Button::new("Fijar")).clicked() {
+                    self.pin();
+                    ui.ctx().request_repaint();
+                }
+            });
+            if let Some(message) = self.state.message() {
+                ui.colored_label(ui.visuals().warn_fg_color, message);
+            }
+            ui.separator();
+            self.list(ui, now);
+        });
+
+        self.form(&ctx);
+        self.delete_confirmation(&ctx);
+    }
+
+    fn widget(&mut self, ui: &mut egui::Ui, now: Now) {
+        let action = widget::show(ui, &self.state.countdowns().sorted(now), now);
+        match action {
+            Some(WidgetAction::Drag) => ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag),
+            Some(WidgetAction::ShowNormal) => {
+                self.state.set_mode(Mode::Normal);
+                ui.ctx().request_repaint();
+            }
+            Some(WidgetAction::Quit) => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
+            None => {}
+        }
     }
 
     fn list(&mut self, ui: &mut egui::Ui, now: Now) {
@@ -209,30 +395,16 @@ impl App {
 impl eframe::App for App {
     /// Also runs while the window is minimised, so expiry is detected here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.state.tick(Now::read()) {
-            bring_to_front(ctx);
+        if let Some(wait) = self.update(ctx, Now::read()) {
+            ctx.request_repaint_after(wait);
         }
-        self.schedule();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = Now::read();
 
-        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            if ui.add(Button::new("Nuevo")).clicked() {
-                self.editor = Some(Editor::new(now.utc, &self.zone));
-            }
-            if let Some(message) = self.state.message() {
-                ui.colored_label(ui.visuals().warn_fg_color, message);
-            }
-            ui.separator();
-            self.list(ui, now);
-        });
-
-        self.form(&ctx);
-        self.delete_confirmation(&ctx);
+        self.draw(ui, now);
         // The actions above may have changed what expires next.
         self.schedule();
 
@@ -248,22 +420,27 @@ impl eframe::App for App {
             ctx.request_repaint_after(delay);
         }
     }
+
+    /// Only the widget has see-through corners.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.view == Some(View::Widget) {
+            [0.0; 4]
+        } else {
+            visuals.panel_fill.to_normalized_gamma_f32()
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.state.save_window();
+    }
 }
 
 fn row(ui: &mut egui::Ui, countdown: &Countdown, now: Now, action: &mut Option<Action>) {
-    let remaining = countdown.remaining(now);
-
     ui.group(|ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(RichText::new(countdown.name()).strong()).truncate());
         ui.horizontal(|ui| {
-            let text = if countdown.is_finished() {
-                RichText::new("¡Tiempo!").color(ui.visuals().error_fg_color)
-            } else if remaining < ABOUT_TO_EXPIRE {
-                RichText::new(format_remaining(remaining)).color(ui.visuals().warn_fg_color)
-            } else {
-                RichText::new(format_remaining(remaining))
-            };
+            let text = remaining_text(ui, countdown, now);
             ui.label(text.size(30.0));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -298,19 +475,76 @@ fn until_next_second(remaining: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
     use eframe::egui::{Event, Modifiers, RawInput};
 
     use super::*;
+    use crate::alarm::Sound;
     use crate::domain::draft::Draft;
 
-    /// Without a storage path, nothing is written to disk.
-    fn app() -> App {
-        App {
-            state: AppState::load(None, Now::read()),
-            scheduler: Scheduler::spawn(|| {}),
-            zone: TimeZone::UTC,
-            editor: None,
+    struct Recorder(Rc<RefCell<Vec<&'static str>>>);
+
+    impl Sound for Recorder {
+        fn start(&mut self) {
+            self.0.borrow_mut().push("start");
         }
+
+        fn stop(&mut self) {
+            self.0.borrow_mut().push("stop");
+        }
+    }
+
+    struct Fakes {
+        sound: Rc<RefCell<Vec<&'static str>>>,
+        locked: Rc<Cell<bool>>,
+    }
+
+    /// Without a storage path, nothing is written to disk.
+    fn app_with_fakes() -> (App, Fakes) {
+        let fakes = Fakes {
+            sound: Rc::default(),
+            locked: Rc::default(),
+        };
+        let locked = Rc::clone(&fakes.locked);
+        let app = App::with(
+            AppState::load(None, Now::read()),
+            Scheduler::spawn(|| {}),
+            Alarm::new(Box::new(Recorder(Rc::clone(&fakes.sound)))),
+            Box::new(move || locked.get()),
+            TimeZone::UTC,
+        );
+        (app, fakes)
+    }
+
+    fn app() -> App {
+        app_with_fakes().0
+    }
+
+    fn add_minute_timer(app: &mut App, now: Now) {
+        let draft = Draft::Timer {
+            name: "Pasta".into(),
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+        };
+        app.state.create(&draft, now, &app.zone).unwrap();
+    }
+
+    fn later(from: Now, seconds: u64) -> Now {
+        Now {
+            mono: from.mono + Duration::from_secs(seconds),
+            utc: from.utc + Duration::from_secs(seconds),
+        }
+    }
+
+    /// Runs the logic of one frame and returns when it asks to run again.
+    fn update(ctx: &egui::Context, app: &mut App, now: Now) -> Option<Duration> {
+        let mut wake = None;
+        ctx.run_ui(RawInput::default(), |ui| wake = app.update(ui.ctx(), now))
+            .drop_without_applying_deltas();
+        wake
     }
 
     fn enter() -> RawInput {
@@ -381,5 +615,82 @@ mod tests {
 
         assert!(app.editor.is_none());
         assert_eq!(names(&app), ["Arroz"]);
+    }
+
+    #[test]
+    fn pin_switches_to_widget() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let now = Now::read();
+        update(&ctx, &mut app, now);
+        assert_eq!(app.view, Some(View::Normal));
+
+        app.pin();
+        update(&ctx, &mut app, now);
+
+        assert_eq!(app.view, Some(View::Widget));
+        assert_eq!(app.state.window().mode, Mode::Widget);
+    }
+
+    #[test]
+    fn expiry_while_in_widget_shows_alert() {
+        let ctx = egui::Context::default();
+        let (mut app, fakes) = app_with_fakes();
+        let now = Now::read();
+        add_minute_timer(&mut app, now);
+        app.pin();
+        update(&ctx, &mut app, now);
+
+        update(&ctx, &mut app, later(now, 60));
+
+        assert_eq!(app.view, Some(View::Alert));
+        assert_eq!(*fakes.sound.borrow(), ["start"]);
+
+        app.state.stop_alarm();
+        update(&ctx, &mut app, later(now, 61));
+
+        assert_eq!(app.view, Some(View::Widget));
+        assert_eq!(*fakes.sound.borrow(), ["start", "stop"]);
+    }
+
+    #[test]
+    fn locked_pc_keeps_polling() {
+        let ctx = egui::Context::default();
+        let (mut app, fakes) = app_with_fakes();
+        let now = Now::read();
+        add_minute_timer(&mut app, now);
+        fakes.locked.set(true);
+        assert_eq!(update(&ctx, &mut app, now), None);
+
+        let wake = update(&ctx, &mut app, later(now, 60));
+
+        assert!(wake.is_some_and(|wait| wait <= Duration::from_secs(1)));
+        assert!(fakes.sound.borrow().is_empty());
+
+        fakes.locked.set(false);
+        update(&ctx, &mut app, later(now, 61));
+        assert_eq!(*fakes.sound.borrow(), ["start"]);
+    }
+
+    #[test]
+    fn editor_survives_an_alarm() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let now = Now::read();
+        add_minute_timer(&mut app, now);
+        let mut editor = Editor::new(now.utc, &app.zone);
+        editor.name = "Arroz".into();
+        editor.just_opened = false;
+        app.editor = Some(editor);
+
+        update(&ctx, &mut app, later(now, 60));
+        ctx.run_ui(enter(), |ui| app.draw(ui, later(now, 60)))
+            .drop_without_applying_deltas();
+
+        assert_eq!(app.view, Some(View::Alert));
+        assert_eq!(app.editor.as_ref().map(|e| e.name.as_str()), Some("Arroz"));
+        // Neither saved by Enter, nor was the alarm stopped by it.
+        assert_eq!(names(&app), ["Pasta"]);
+        assert_eq!(app.state.countdowns().ringing().len(), 1);
     }
 }
