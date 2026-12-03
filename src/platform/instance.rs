@@ -3,8 +3,13 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
+    WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
@@ -13,6 +18,8 @@ use super::wide;
 
 /// Per session, so two users do not block each other.
 const INSTANCE_NAME: &str = "Local\\EniTimer.SingleInstance";
+/// Set by a second copy to ask the first one to show itself.
+const SHOW_NAME: &str = "Local\\EniTimer.Show";
 /// The class winit registers for every window; excludes Explorer and console
 /// windows with the same title.
 const WINDOW_CLASS: &str = "Window Class";
@@ -58,6 +65,61 @@ impl Drop for SingleInstance {
             // SAFETY: the handle is valid and owned by this value alone.
             unsafe { CloseHandle(self.0) };
         }
+    }
+}
+
+/// Calls `on_show`, from a thread that lives as long as the process, each time
+/// another copy asks this one to show itself. Returns whether it is listening.
+pub fn listen_for_show(on_show: impl Fn() + Send + 'static) -> bool {
+    listen_named(SHOW_NAME, on_show)
+}
+
+/// Asks the running copy to show itself, waiting up to `timeout` for it to
+/// start listening. Returns whether it was told.
+pub fn ask_to_show(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if signal_named(SHOW_NAME) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn listen_named(name: &str, on_show: impl Fn() + Send + 'static) -> bool {
+    let name = wide(name);
+    // SAFETY: `name` is NUL-terminated and outlives the call, and null
+    // security attributes are allowed. The event resets itself once waited on.
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if event.is_null() {
+        return false;
+    }
+    // A handle is a process-wide value, but the pointer type is not `Send`.
+    let event = event as usize;
+    thread::spawn(move || {
+        // SAFETY: the handle is never closed, so it stays valid for the thread.
+        while unsafe { WaitForSingleObject(event as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
+            on_show();
+        }
+    });
+    true
+}
+
+fn signal_named(name: &str) -> bool {
+    let name = wide(name);
+    // SAFETY: `name` is NUL-terminated and outlives the call; the handle is
+    // checked before use and closed once.
+    unsafe {
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if event.is_null() {
+            return false;
+        }
+        let signalled = SetEvent(event) != 0;
+        CloseHandle(event);
+        signalled
     }
 }
 
@@ -115,5 +177,36 @@ mod tests {
         let title = format!("EniTimer.Test.{}", std::process::id());
 
         assert!(!show_existing_window(&title, Duration::ZERO));
+    }
+
+    #[test]
+    fn second_copy_signals_the_first() {
+        let name = format!("Local\\EniTimer.Test.Show.{}", std::process::id());
+        let (sender, signals) = std::sync::mpsc::channel();
+        assert!(!signal_named(&name), "nobody listening yet");
+
+        assert!(listen_named(&name, move || {
+            let _ = sender.send(());
+        }));
+
+        // Every signal is delivered, not just the first.
+        for _ in 0..2 {
+            assert!(signal_named(&name));
+            assert!(signals.recv_timeout(Duration::from_secs(5)).is_ok());
+        }
+    }
+
+    #[test]
+    fn listener_ignores_other_names() {
+        let name = format!("Local\\EniTimer.Test.Mine.{}", std::process::id());
+        let other = format!("Local\\EniTimer.Test.Other.{}", std::process::id());
+        let (sender, signals) = std::sync::mpsc::channel();
+        assert!(listen_named(&name, move || {
+            let _ = sender.send(());
+        }));
+
+        assert!(!signal_named(&other));
+
+        assert!(signals.recv_timeout(Duration::from_millis(100)).is_err());
     }
 }
