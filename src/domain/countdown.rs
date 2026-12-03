@@ -108,9 +108,13 @@ impl Countdown {
         }
     }
 
-    /// Turns a restored timer into a paused one with `left` to run.
+    /// Turns a restored timer into a paused one with `left` to run, at most its
+    /// duration.
     pub fn restore_paused(&mut self, left: Duration) {
-        self.paused = Some(left);
+        self.paused = Some(match self.kind {
+            Kind::Timer { duration, .. } => left.min(duration),
+            Kind::Date => left,
+        });
         self.finished = false;
         self.fired = false;
     }
@@ -204,37 +208,46 @@ impl Countdown {
         true
     }
 
-    /// Returns `false` if it was not paused.
+    /// Returns `false` if it was not paused, or if the deadline cannot be
+    /// represented.
     pub fn resume(&mut self, now: Now) -> bool {
         let Kind::Timer { duration, .. } = self.kind else {
             return false;
         };
-        let Some(left) = self.paused.take() else {
+        let Some(left) = self.paused else {
             return false;
         };
-        self.run_for(duration, left, now);
+        if !self.run_for(duration, left, now) {
+            return false;
+        }
+        self.paused = None;
         true
     }
 
-    /// Runs a timer again for its whole duration. Returns `false` for a date.
+    /// Runs a timer again for its whole duration. Returns `false` for a date, or
+    /// if the deadline cannot be represented.
     pub fn restart(&mut self, now: Now) -> bool {
         let Kind::Timer { duration, .. } = self.kind else {
             return false;
         };
+        if !self.run_for(duration, duration, now) {
+            return false;
+        }
         self.paused = None;
         self.finished = false;
         self.fired = false;
         self.snoozed_until = None;
-        self.run_for(duration, duration, now);
         true
     }
 
-    fn run_for(&mut self, duration: Duration, left: Duration, now: Now) {
-        self.kind = Kind::Timer {
-            duration,
-            deadline: now.mono + left,
+    /// Returns `false`, changing nothing, if the deadline is out of range.
+    fn run_for(&mut self, duration: Duration, left: Duration, now: Now) -> bool {
+        let Some(deadline) = now.mono.checked_add(left) else {
+            return false;
         };
+        self.kind = Kind::Timer { duration, deadline };
         self.target_utc = now.utc.checked_add(left).unwrap_or(Timestamp::MAX);
+        true
     }
 
     /// Returns `true` only on the call that finds the countdown newly expired,
@@ -463,5 +476,54 @@ mod tests {
 
         assert_eq!(timer.snoozed_until(), None);
         assert!(!timer.poll_expired(later(start, 600, 600)));
+    }
+
+    /// A stored timer, with a duration no `add` form would accept if need be.
+    fn stored_timer(duration: Duration, finished: bool, start: Now) -> Countdown {
+        Countdown::restore(
+            1,
+            "Pasta".into(),
+            Some(duration),
+            start.utc + MINUTE,
+            finished,
+            false,
+            start,
+        )
+    }
+
+    #[test]
+    fn restore_paused_caps_at_duration() {
+        let start = start();
+        let mut timer = stored_timer(MINUTE, false, start);
+
+        timer.restore_paused(Duration::from_secs(u64::MAX));
+
+        assert_eq!(timer.remaining(start), MINUTE);
+        assert!(timer.resume(start));
+        assert_eq!(timer.remaining(start), MINUTE);
+    }
+
+    #[test]
+    fn restart_beyond_clock_range_changes_nothing() {
+        let start = start();
+        let mut timer = stored_timer(Duration::from_secs(u64::MAX), true, start);
+
+        assert!(!timer.restart(start));
+
+        assert!(timer.is_finished());
+        assert!(timer.is_ringing());
+    }
+
+    #[test]
+    fn resume_beyond_clock_range_stays_paused() {
+        let start = start();
+        let huge = Duration::from_secs(u64::MAX);
+        let mut timer = stored_timer(huge, false, start);
+        timer.restore_paused(huge);
+
+        assert!(!timer.resume(start));
+
+        assert!(timer.is_paused());
+        assert_eq!(timer.remaining(start), huge);
     }
 }

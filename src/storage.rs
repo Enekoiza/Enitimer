@@ -689,4 +689,63 @@ pub mod tests {
         assert!(!loaded.countdowns.get(1).unwrap().is_paused());
         assert_eq!(loaded.window.snooze.get(), 5);
     }
+
+    #[test]
+    fn paused_beyond_duration_loads_capped() {
+        let dir = TempDir::new("paused-capped");
+        let edited = r#"{"version":1,"countdowns":[{"id":1,"name":"Pasta","kind":"timer",
+            "duration_secs":600,"state":"paused","target_utc":"2026-01-01T10:05:00Z",
+            "fired":false,"remaining_secs":18446744073709551615}]}"#;
+        fs::write(dir.file(), edited).unwrap();
+
+        let mut loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        assert_eq!(
+            loaded.countdowns.get(1).unwrap().remaining(start()),
+            Duration::from_secs(600)
+        );
+        assert!(loaded.countdowns.resume(1, start()));
+    }
+
+    #[test]
+    fn huge_duration_restart_is_refused() {
+        let dir = TempDir::new("huge-duration");
+        let edited = r#"{"version":1,"countdowns":[{"id":1,"name":"Pasta","kind":"timer",
+            "duration_secs":18446744073709551615,"state":"finished",
+            "target_utc":"2026-01-01T10:05:00Z","fired":false}]}"#;
+        fs::write(dir.file(), edited).unwrap();
+
+        let mut loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        assert!(!loaded.countdowns.restart(1, start()));
+        assert!(loaded.countdowns.get(1).unwrap().is_finished());
+    }
+
+    /// With the clock set back, a timer can have more left than its duration.
+    #[test]
+    fn paused_after_clock_set_back_round_trips() {
+        let dir = TempDir::new("clock-set-back");
+        let storage = Storage::new(dir.file());
+        let start = start();
+        let mut list = Countdowns::from_items(vec![Countdown::restore(
+            1,
+            "Pasta".into(),
+            Some(Duration::from_secs(600)),
+            start.utc + Duration::from_secs(3_600),
+            false,
+            false,
+            start,
+        )]);
+        list.pause(1, start);
+
+        storage.save(&list, &Preferences::default()).unwrap();
+        let loaded = storage.load(start);
+
+        assert_eq!(loaded.warning, None);
+        let timer = loaded.countdowns.get(1).unwrap();
+        assert!(timer.is_paused());
+        assert_eq!(timer.remaining(start), Duration::from_secs(600));
+    }
 }
