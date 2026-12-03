@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::countdown::{Countdown, Kind, Now};
 use crate::domain::list::Countdowns;
+use crate::domain::window::{Mode, NormalPlacement, Preferences};
 
 const VERSION: u32 = 1;
 
@@ -22,6 +23,18 @@ struct Header {
 struct Document {
     version: u32,
     countdowns: Vec<Record>,
+    #[serde(default)]
+    window: WindowRecord,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct WindowRecord {
+    widget_mode: bool,
+    position: Option<[f32; 2]>,
+    size: Option<[f32; 2]>,
+    maximised: bool,
+    widget_position: Option<[f32; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,6 +45,9 @@ struct Record {
     kind: RecordKind,
     state: State,
     target_utc: Timestamp,
+    /// Missing in files from before alarms existed.
+    #[serde(default)]
+    fired: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +77,7 @@ pub enum LoadWarning {
 
 pub struct Loaded {
     pub countdowns: Countdowns,
+    pub window: Preferences,
     pub warning: Option<LoadWarning>,
 }
 
@@ -86,10 +103,7 @@ impl Storage {
     pub fn load(&self, now: Now) -> Loaded {
         match fs::read(&self.path) {
             Ok(bytes) => match parse(&bytes, now) {
-                Ok(countdowns) => Loaded {
-                    countdowns,
-                    warning: None,
-                },
+                Ok(loaded) => loaded,
                 Err(warning) => self.set_aside(warning),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => empty(None),
@@ -98,10 +112,11 @@ impl Storage {
     }
 
     /// Writes a temporary file and renames it over the previous one.
-    pub fn save(&self, countdowns: &Countdowns) -> io::Result<()> {
+    pub fn save(&self, countdowns: &Countdowns, window: &Preferences) -> io::Result<()> {
         let document = Document {
             version: VERSION,
             countdowns: countdowns.items().iter().map(record).collect(),
+            window: window_record(window),
         };
         let json = serde_json::to_vec_pretty(&document)?;
 
@@ -138,6 +153,7 @@ impl Storage {
 fn empty(warning: Option<LoadWarning>) -> Loaded {
     Loaded {
         countdowns: Countdowns::default(),
+        window: Preferences::default(),
         warning,
     }
 }
@@ -149,7 +165,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn parse(bytes: &[u8], now: Now) -> Result<Countdowns, LoadWarning> {
+fn parse(bytes: &[u8], now: Now) -> Result<Loaded, LoadWarning> {
     // The version is read first: another one may have a different shape.
     let header: Header = serde_json::from_slice(bytes).map_err(|_| LoadWarning::Corrupt)?;
     if header.version != VERSION {
@@ -165,18 +181,51 @@ fn parse(bytes: &[u8], now: Now) -> Result<Countdowns, LoadWarning> {
                 RecordKind::Timer { duration_secs } => Some(Duration::from_secs(duration_secs)),
                 RecordKind::Date => None,
             };
+            let finished = matches!(record.state, State::Finished);
             Countdown::restore(
                 record.id,
                 record.name,
                 duration,
                 record.target_utc,
-                matches!(record.state, State::Finished),
+                finished,
+                // Without the field, a finished countdown had already notified.
+                record.fired.unwrap_or(finished),
                 now,
             )
         })
         .collect();
 
-    Ok(Countdowns::from_items(items))
+    Ok(Loaded {
+        countdowns: Countdowns::from_items(items),
+        window: preferences(document.window),
+        warning: None,
+    })
+}
+
+fn preferences(record: WindowRecord) -> Preferences {
+    Preferences {
+        mode: if record.widget_mode {
+            Mode::Widget
+        } else {
+            Mode::Normal
+        },
+        normal: NormalPlacement {
+            position: record.position,
+            size: record.size,
+            maximised: record.maximised,
+        },
+        widget: record.widget_position,
+    }
+}
+
+fn window_record(window: &Preferences) -> WindowRecord {
+    WindowRecord {
+        widget_mode: window.mode == Mode::Widget,
+        position: window.normal.position,
+        size: window.normal.size,
+        maximised: window.normal.maximised,
+        widget_position: window.widget,
+    }
 }
 
 fn record(countdown: &Countdown) -> Record {
@@ -195,6 +244,7 @@ fn record(countdown: &Countdown) -> Record {
             State::Running
         },
         target_utc: countdown.target_utc(),
+        fired: Some(countdown.is_finished() && !countdown.is_ringing()),
     }
 }
 
@@ -205,6 +255,7 @@ pub mod tests {
     use super::*;
     use crate::domain::countdown::Countdown;
     use crate::domain::list::Spec;
+    use crate::domain::window::{Mode, NormalPlacement};
 
     /// A directory of its own for each test, removed on drop.
     pub struct TempDir(PathBuf);
@@ -280,7 +331,7 @@ pub mod tests {
         let storage = Storage::new(dir.file());
         let now = start();
 
-        storage.save(&sample(now)).unwrap();
+        storage.save(&sample(now), &Preferences::default()).unwrap();
         let loaded = storage.load(now);
 
         assert_eq!(loaded.warning, None);
@@ -304,7 +355,9 @@ pub mod tests {
         let dir = TempDir::new("remaining");
         let storage = Storage::new(dir.file());
         let saved_at = start();
-        storage.save(&sample(saved_at)).unwrap();
+        storage
+            .save(&sample(saved_at), &Preferences::default())
+            .unwrap();
 
         // The monotonic clock of the new process is unrelated to the old one.
         let reopened = Now {
@@ -322,7 +375,9 @@ pub mod tests {
         let dir = TempDir::new("past-due");
         let storage = Storage::new(dir.file());
         let saved_at = start();
-        storage.save(&sample(saved_at)).unwrap();
+        storage
+            .save(&sample(saved_at), &Preferences::default())
+            .unwrap();
 
         let mut loaded = storage.load(later(saved_at, 90_000));
 
@@ -352,7 +407,9 @@ pub mod tests {
         let storage = Storage::new(dir.file());
 
         let loaded = storage.load(start());
-        storage.save(&sample(start())).unwrap();
+        storage
+            .save(&sample(start()), &Preferences::default())
+            .unwrap();
 
         assert_eq!(loaded.warning, Some(LoadWarning::Corrupt));
         assert!(loaded.countdowns.items().is_empty());
@@ -381,12 +438,99 @@ pub mod tests {
         let dir = TempDir::new("interrupted");
         let storage = Storage::new(dir.file());
         let now = start();
-        storage.save(&sample(now)).unwrap();
+        storage.save(&sample(now), &Preferences::default()).unwrap();
 
         // A directory in place of the temporary file makes the next write fail.
         fs::create_dir(dir.file().with_file_name("countdowns.json.tmp")).unwrap();
 
-        assert!(storage.save(&Countdowns::default()).is_err());
+        assert!(
+            storage
+                .save(&Countdowns::default(), &Preferences::default())
+                .is_err()
+        );
         assert_eq!(names(&storage.load(now).countdowns), ["Pasta", "Viaje"]);
+    }
+
+    #[test]
+    fn round_trips_fired() {
+        let dir = TempDir::new("fired");
+        let storage = Storage::new(dir.file());
+        let start = start();
+        let mut list = sample(start);
+        list.poll_expired(later(start, 700));
+
+        storage.save(&list, &Preferences::default()).unwrap();
+        let mut loaded = storage.load(later(start, 701)).countdowns;
+        assert_eq!(loaded.ringing().len(), 1, "not stopped yet");
+
+        loaded.dismiss_ringing();
+        storage.save(&loaded, &Preferences::default()).unwrap();
+
+        assert!(
+            storage
+                .load(later(start, 702))
+                .countdowns
+                .ringing()
+                .is_empty()
+        );
+    }
+
+    /// Files written before `fired` existed had already notified the user.
+    #[test]
+    fn finished_without_fired_loads_silent() {
+        let dir = TempDir::new("without-fired");
+        let old = r#"{"version": 1, "countdowns": [{"id": 1, "name": "Pasta",
+            "kind": "date", "state": "finished", "target_utc": "2025-12-31T10:00:00Z"}]}"#;
+        fs::write(dir.file(), old).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        assert!(loaded.countdowns.get(1).unwrap().is_finished());
+        assert!(loaded.countdowns.ringing().is_empty());
+    }
+
+    #[test]
+    fn expired_while_closed_loads_ringing() {
+        let dir = TempDir::new("while-closed");
+        let storage = Storage::new(dir.file());
+        let saved_at = start();
+        storage
+            .save(&sample(saved_at), &Preferences::default())
+            .unwrap();
+
+        let loaded = storage.load(later(saved_at, 90_000));
+
+        assert_eq!(loaded.countdowns.ringing().len(), 2);
+    }
+
+    #[test]
+    fn round_trips_window_preferences() {
+        let dir = TempDir::new("window");
+        let storage = Storage::new(dir.file());
+        let prefs = Preferences {
+            mode: Mode::Widget,
+            normal: NormalPlacement {
+                position: Some([100.0, 80.0]),
+                size: Some([500.0, 600.0]),
+                maximised: true,
+            },
+            widget: Some([1500.0, 40.0]),
+        };
+
+        storage.save(&sample(start()), &prefs).unwrap();
+
+        assert_eq!(storage.load(start()).window, prefs);
+    }
+
+    #[test]
+    fn missing_preferences_use_defaults() {
+        let dir = TempDir::new("no-window");
+        fs::write(dir.file(), r#"{"version": 1, "countdowns": []}"#).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        assert_eq!(loaded.window, Preferences::default());
     }
 }

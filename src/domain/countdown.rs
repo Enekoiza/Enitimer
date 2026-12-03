@@ -38,6 +38,8 @@ pub struct Countdown {
     kind: Kind,
     target_utc: Timestamp,
     finished: bool,
+    /// The alarm for this expiry has already been stopped by the user.
+    fired: bool,
 }
 
 impl Countdown {
@@ -51,6 +53,7 @@ impl Countdown {
             },
             target_utc: now.utc.checked_add(duration).unwrap_or(Timestamp::MAX),
             finished: false,
+            fired: false,
         }
     }
 
@@ -61,17 +64,19 @@ impl Countdown {
             kind: Kind::Date,
             target_utc,
             finished: false,
+            fired: false,
         }
     }
 
     /// Rebuilds a stored countdown. One that expired in the meantime comes back
-    /// finished, so that it is not reported as newly expired.
+    /// finished, so that it is not reported as newly expired, but still ringing.
     pub fn restore(
         id: u64,
         name: String,
         timer_duration: Option<Duration>,
         target_utc: Timestamp,
         finished: bool,
+        fired: bool,
         now: Now,
     ) -> Self {
         let left = time_between(now.utc, target_utc);
@@ -89,6 +94,7 @@ impl Countdown {
             kind,
             target_utc,
             finished: finished || left.is_zero(),
+            fired: fired && finished,
         }
     }
 
@@ -114,6 +120,18 @@ impl Countdown {
 
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// Expired, and the user has not stopped its alarm yet.
+    pub fn is_ringing(&self) -> bool {
+        self.finished && !self.fired
+    }
+
+    /// Stops the alarm. Returns `false` if it was not ringing.
+    pub fn dismiss(&mut self) -> bool {
+        let was_ringing = self.is_ringing();
+        self.fired |= was_ringing;
+        was_ringing
     }
 
     pub fn remaining(&self, now: Now) -> Duration {
@@ -191,5 +209,51 @@ mod tests {
         assert!(!timer.poll_expired(later(start, 61, 61)));
         assert!(timer.is_finished());
         assert_eq!(timer.remaining(start), Duration::ZERO);
+    }
+
+    #[test]
+    fn expiry_starts_ringing() {
+        let start = start();
+        let mut timer = Countdown::timer(1, "Pasta".into(), MINUTE, start);
+        assert!(!timer.is_ringing());
+
+        timer.poll_expired(later(start, 60, 60));
+
+        assert!(timer.is_ringing());
+    }
+
+    #[test]
+    fn dismiss_stops_ringing() {
+        let start = start();
+        let mut timer = Countdown::timer(1, "Pasta".into(), MINUTE, start);
+        assert!(!timer.dismiss(), "nothing to dismiss while running");
+        timer.poll_expired(later(start, 60, 60));
+
+        assert!(timer.dismiss());
+
+        assert!(!timer.is_ringing());
+        assert!(timer.is_finished());
+        assert!(!timer.dismiss());
+    }
+
+    #[test]
+    fn restore_past_due_is_ringing() {
+        let start = start();
+        let past = start.utc - MINUTE;
+
+        let date = Countdown::restore(1, "Viaje".into(), None, past, false, false, start);
+
+        assert!(date.is_ringing());
+    }
+
+    #[test]
+    fn restore_dismissed_stays_silent() {
+        let start = start();
+        let past = start.utc - MINUTE;
+
+        let date = Countdown::restore(1, "Viaje".into(), None, past, true, true, start);
+
+        assert!(date.is_finished());
+        assert!(!date.is_ringing());
     }
 }
