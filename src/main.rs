@@ -1,22 +1,33 @@
-mod app;
+// No console window next to the app in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod domain;
+mod platform;
+mod scheduler;
+mod storage;
+mod ui;
 
 use eframe::egui::ViewportBuilder;
 
+const APP_NAME: &str = "EniTimer";
+
 fn main() -> eframe::Result {
+    // A second copy would save over the first one's countdowns.
+    let Some(_instance) = platform::SingleInstance::claim() else {
+        platform::show_existing_window(APP_NAME, platform::WAIT_FOR_WINDOW);
+        return Ok(());
+    };
+
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([220.0, 140.0])
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top(),
+            .with_inner_size([420.0, 560.0])
+            .with_min_inner_size([360.0, 480.0]),
         ..Default::default()
     };
 
     eframe::run_native(
-        "EniTimer",
+        APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(app::PrototypeApp::new(&cc.egui_ctx)))),
+        Box::new(|cc| Ok(Box::new(ui::app::App::new(&cc.egui_ctx)))),
     )
 }
