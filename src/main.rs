@@ -17,9 +17,8 @@ fn main() -> eframe::Result {
     // A second copy would save over the first one's countdowns.
     let Some(_instance) = platform::SingleInstance::claim() else {
         // The first copy may be hidden, and only it can show itself again; this
-        // one, having the user's attention, can then bring it to the front.
-        platform::ask_to_show(platform::WAIT_FOR_WINDOW);
-        platform::show_existing_window(APP_NAME, platform::WAIT_FOR_WINDOW);
+        // one, having the user's attention, then brings it to the front.
+        platform::show_running_copy(APP_NAME, platform::WAIT_FOR_WINDOW);
         return Ok(());
     };
 

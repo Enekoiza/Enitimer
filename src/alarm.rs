@@ -46,13 +46,23 @@ pub trait Notifier {
 }
 
 /// The title and body announcing the expired countdowns, given as `(id, name)`.
+/// Unnamed countdowns are left out of the list; if none has a name, the body
+/// says how many ended.
 fn toast_text(ringing: &[(u64, &str)]) -> (&'static str, String) {
     let names: Vec<&str> = ringing
         .iter()
-        .map(|&(_, name)| name)
+        .map(|&(_, name)| name.trim())
         .filter(|name| !name.is_empty())
         .collect();
-    ("¡Tiempo!", names.join(", "))
+    let body = if names.is_empty() {
+        match ringing.len() {
+            1 => "Ha terminado una cuenta atrás".to_owned(),
+            n => format!("Han terminado {n} cuentas atrás"),
+        }
+    } else {
+        names.join(", ")
+    };
+    ("¡Tiempo!", body)
 }
 
 /// Announces each alarm once, when it starts to ring.
@@ -224,5 +234,24 @@ mod tests {
 
         assert_eq!(title, "¡Tiempo!");
         assert_eq!(body, "Pasta, Viaje");
+    }
+
+    #[test]
+    fn toast_text_counts_unnamed_alarms() {
+        let (title, body) = toast_text(&[(1, "")]);
+
+        assert_eq!(title, "¡Tiempo!");
+        assert_eq!(body, "Ha terminado una cuenta atrás");
+
+        let (_, body) = toast_text(&[(1, ""), (2, "  ")]);
+
+        assert_eq!(body, "Han terminado 2 cuentas atrás");
+    }
+
+    #[test]
+    fn toast_text_skips_unnamed_when_some_are_named() {
+        let (_, body) = toast_text(&[(1, " Pasta "), (2, "  ")]);
+
+        assert_eq!(body, "Pasta");
     }
 }

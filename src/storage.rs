@@ -25,8 +25,6 @@ struct Document {
     countdowns: Vec<Record>,
     #[serde(default)]
     window: WindowRecord,
-    #[serde(default)]
-    snooze_minutes: Option<u32>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -39,6 +37,8 @@ struct WindowRecord {
     widget_position: Option<[f32; 2]>,
     position_pixels_per_point: Option<f32>,
     widget_pixels_per_point: Option<f32>,
+    /// Missing in v0.2 files.
+    snooze_minutes: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -128,7 +128,6 @@ impl Storage {
             version: VERSION,
             countdowns: countdowns.items().iter().map(record).collect(),
             window: window_record(window),
-            snooze_minutes: Some(window.snooze.get()),
         };
         let json = serde_json::to_vec_pretty(&document)?;
 
@@ -190,10 +189,7 @@ fn parse(bytes: &[u8], now: Now) -> Result<Loaded, LoadWarning> {
         .into_iter()
         .map(|record| countdown(record, now))
         .collect::<Result<_, _>>()?;
-    let mut window = preferences(document.window);
-    window.snooze = document
-        .snooze_minutes
-        .map_or_else(SnoozeMinutes::default, SnoozeMinutes::new);
+    let window = preferences(document.window);
 
     Ok(Loaded {
         countdowns: Countdowns::from_items(items),
@@ -248,7 +244,9 @@ fn preferences(record: WindowRecord) -> Preferences {
             points,
             pixels_per_point: valid_scale(record.widget_pixels_per_point),
         }),
-        snooze: SnoozeMinutes::default(),
+        snooze: record
+            .snooze_minutes
+            .map_or_else(SnoozeMinutes::default, SnoozeMinutes::new),
     }
 }
 
@@ -267,6 +265,7 @@ fn window_record(window: &Preferences) -> WindowRecord {
         widget_position: widget.map(|position| position.points),
         position_pixels_per_point: position.and_then(|position| position.pixels_per_point),
         widget_pixels_per_point: widget.and_then(|position| position.pixels_per_point),
+        snooze_minutes: Some(window.snooze.get()),
     }
 }
 
@@ -672,7 +671,28 @@ pub mod tests {
 
         storage.save(&sample(start()), &prefs).unwrap();
 
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.file()).unwrap()).unwrap();
+        assert_eq!(value["window"]["snooze_minutes"], 15);
+        assert!(value.get("snooze_minutes").is_none());
         assert_eq!(storage.load(start()).window.snooze.get(), 15);
+    }
+
+    #[test]
+    fn unreleased_top_level_snooze_minutes_loads() {
+        let dir = TempDir::new("top-level-snooze");
+        let old = r#"{"version":1,"countdowns":[{"id":1,"name":"Pasta","kind":"timer",
+            "duration_secs":600,"state":"running","target_utc":"2026-01-01T10:05:00Z",
+            "fired":false}],"window":{"widget_mode":true},"snooze_minutes":15}"#;
+        fs::write(dir.file(), old).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        assert!(loaded.countdowns.get(1).is_some());
+        assert_eq!(loaded.window.mode, Mode::Widget);
+        // only unreleased builds wrote it there; not migrated
+        assert_eq!(loaded.window.snooze.get(), 5);
     }
 
     #[test]

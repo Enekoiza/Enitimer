@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
@@ -74,12 +74,31 @@ pub fn listen_for_show(on_show: impl Fn() + Send + 'static) -> bool {
     listen_named(SHOW_NAME, on_show)
 }
 
-/// Asks the running copy to show itself, waiting up to `timeout` for it to
-/// start listening. Returns whether it was told.
-pub fn ask_to_show(timeout: Duration) -> bool {
+/// Asks the running copy to show itself and brings its window to the front,
+/// waiting up to `timeout` for it to start listening or to show a window. A
+/// copy without the show event (v0.2) is reached through its visible window
+/// alone. Returns whether it was reached.
+pub fn show_running_copy(title: &str, timeout: Duration) -> bool {
+    show_named(SHOW_NAME, title, timeout)
+}
+
+fn show_named(show_name: &str, title: &str, timeout: Duration) -> bool {
+    let title = wide(title);
     let deadline = Instant::now() + timeout;
     loop {
-        if signal_named(SHOW_NAME) {
+        if signal_named(show_name) {
+            // It shows itself on its next frame; this copy, having the user's
+            // attention, then brings it to the front.
+            let Some(window) = wait_for_visible(&title, Instant::now() + timeout) else {
+                return false;
+            };
+            bring_to_front(window);
+            return true;
+        }
+        // A copy that is not listening (v0.2, or a v1.0 whose listener
+        // failed) can still be brought to the front while it is visible.
+        if let Some(window) = find_visible(&title) {
+            bring_to_front(window);
             return true;
         }
         if Instant::now() >= deadline {
@@ -123,26 +142,30 @@ fn signal_named(name: &str) -> bool {
     }
 }
 
-/// Brings the window with this title to the front, waiting up to `timeout` for
-/// it to appear. Returns whether it was found.
-pub fn show_existing_window(title: &str, timeout: Duration) -> bool {
+/// The visible window with this NUL-terminated title, if there is one now.
+fn find_visible(title: &[u16]) -> Option<HWND> {
     let class = wide(WINDOW_CLASS);
-    let title = wide(title);
-    let deadline = Instant::now() + timeout;
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let window = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
+    // SAFETY: `window` is only passed on if it is not null.
+    let visible = !window.is_null() && unsafe { IsWindowVisible(window) } != 0;
+    visible.then_some(window)
+}
 
-    let window = loop {
-        // SAFETY: both strings are NUL-terminated and outlive the call.
-        let window = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
-        // SAFETY: `window` is only passed on if it is not null.
-        if !window.is_null() && unsafe { IsWindowVisible(window) } != 0 {
-            break window;
+/// Looks for the window until `deadline`, at least once.
+fn wait_for_visible(title: &[u16], deadline: Instant) -> Option<HWND> {
+    loop {
+        if let Some(window) = find_visible(title) {
+            return Some(window);
         }
         if Instant::now() >= deadline {
-            return false;
+            return None;
         }
         thread::sleep(POLL);
-    };
+    }
+}
 
+fn bring_to_front(window: HWND) {
     // SAFETY: these calls take any window handle and just fail if the window
     // has been closed in the meantime.
     unsafe {
@@ -153,7 +176,6 @@ pub fn show_existing_window(title: &str, timeout: Duration) -> bool {
         // Windows may deny the focus change; there is nothing else to try.
         SetForegroundWindow(window);
     }
-    true
 }
 
 #[cfg(test)]
@@ -176,7 +198,37 @@ mod tests {
     fn gives_up_when_no_window_matches() {
         let title = format!("EniTimer.Test.{}", std::process::id());
 
-        assert!(!show_existing_window(&title, Duration::ZERO));
+        let name = format!("Local\\EniTimer.Test.NoEvent.{}", std::process::id());
+
+        assert!(!show_named(&name, &title, Duration::ZERO));
+    }
+
+    #[test]
+    fn show_signals_a_listening_copy() {
+        let name = format!("Local\\EniTimer.Test.ShowCopy.{}", std::process::id());
+        let title = format!("EniTimer.Test.NoWindow.{}", std::process::id());
+        let (sender, signals) = std::sync::mpsc::channel();
+        assert!(listen_named(&name, move || {
+            let _ = sender.send(());
+        }));
+
+        let reached = show_named(&name, &title, Duration::ZERO);
+
+        assert!(signals.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert!(!reached, "there is no window to bring to the front");
+    }
+
+    #[test]
+    fn show_gives_up_without_event_or_window() {
+        let name = format!("Local\\EniTimer.Test.Unheard.{}", std::process::id());
+        let title = format!("EniTimer.Test.Absent.{}", std::process::id());
+        let start = Instant::now();
+
+        assert!(!show_named(&name, &title, Duration::from_millis(300)));
+
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(300));
+        assert!(elapsed < Duration::from_secs(2));
     }
 
     #[test]
