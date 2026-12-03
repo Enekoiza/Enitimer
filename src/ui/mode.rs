@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Pos2, Vec2, ViewportCommand, ViewportInfo, WindowLevel, pos2, vec2};
+use eframe::egui::{Pos2, Rect, Vec2, ViewportCommand, ViewportInfo, WindowLevel, pos2, vec2};
 
 use crate::domain::window::{Mode, Preferences};
 
@@ -25,11 +25,21 @@ pub enum View {
     Alert,
 }
 
+/// A rectangle in physical pixels, `[left, top, right, bottom]`, as egui points.
+pub fn area_in_points([left, top, right, bottom]: [i32; 4], pixels_per_point: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(left as f32, top as f32),
+        pos2(right as f32, bottom as f32),
+    ) / pixels_per_point
+}
+
 /// Follows the number of countdowns, up to what the screen can hold.
-pub fn widget_height(countdowns: usize, monitor: Option<Vec2>) -> f32 {
+pub fn widget_height(countdowns: usize, area: Option<Rect>) -> f32 {
     let rows = countdowns.max(1) as f32;
     let height = rows * WIDGET_ROW + 2.0 * f32::from(WIDGET_PADDING);
-    monitor.map_or(height, |screen| height.min(screen.y - 2.0 * WIDGET_MARGIN))
+    area.map_or(height, |area| {
+        height.min(area.height() - 2.0 * WIDGET_MARGIN)
+    })
 }
 
 /// A pending alarm takes over; the chosen mode comes back once it stops.
@@ -42,12 +52,13 @@ pub fn view(mode: Mode, ringing: bool) -> View {
 }
 
 /// What to ask of the window to turn it into `to`. `from` is `None` when the
-/// app has just started.
+/// app has just started. `area` is the work area of the window's monitor, in
+/// points, with its origin.
 pub fn commands(
     from: Option<View>,
     to: View,
     prefs: &Preferences,
-    monitor: Option<Vec2>,
+    area: Option<Rect>,
     widget_height: f32,
 ) -> Vec<ViewportCommand> {
     let mut commands = Vec::new();
@@ -56,19 +67,24 @@ pub fn commands(
     }
 
     match to {
-        View::Normal => normal(&mut commands, from, prefs, monitor),
+        View::Normal => normal(&mut commands, from, prefs, area),
         View::Widget => {
             let size = vec2(WIDGET_WIDTH, widget_height);
             floating(&mut commands, size);
             let position = prefs.widget.map(Pos2::from).or_else(|| {
-                monitor.map(|screen| pos2(screen.x - WIDGET_WIDTH - WIDGET_MARGIN, WIDGET_MARGIN))
+                area.map(|area| {
+                    pos2(
+                        area.right() - WIDGET_WIDTH - WIDGET_MARGIN,
+                        area.top() + WIDGET_MARGIN,
+                    )
+                })
             });
             commands.extend(position.map(ViewportCommand::OuterPosition));
         }
         View::Alert => {
             commands.push(ViewportCommand::Minimized(false));
             floating(&mut commands, ALERT_SIZE);
-            let position = monitor.map(|screen| centred(screen, ALERT_SIZE));
+            let position = area.map(|area| centred(area, ALERT_SIZE));
             commands.extend(position.map(ViewportCommand::OuterPosition));
             commands.push(ViewportCommand::Focus);
         }
@@ -87,11 +103,12 @@ fn floating(commands: &mut Vec<ViewportCommand>, size: Vec2) {
     ]);
 }
 
+/// `area` is the work area of the window's monitor, in points, with its origin.
 fn normal(
     commands: &mut Vec<ViewportCommand>,
     from: Option<View>,
     prefs: &Preferences,
-    monitor: Option<Vec2>,
+    area: Option<Rect>,
 ) {
     // At startup the window already has its default shape.
     let changing = from.is_some();
@@ -101,9 +118,8 @@ fn normal(
         .map(Vec2::from)
         .or(changing.then_some(NORMAL_SIZE));
     let position = saved.position.map(Pos2::from).or_else(|| {
-        monitor
-            .filter(|_| changing)
-            .map(|screen| centred(screen, size.unwrap_or(NORMAL_SIZE)))
+        area.filter(|_| changing)
+            .map(|area| centred(area, size.unwrap_or(NORMAL_SIZE)))
     });
 
     commands.extend([
@@ -173,19 +189,19 @@ impl Settle {
     }
 }
 
-fn centred(screen: Vec2, size: Vec2) -> Pos2 {
-    ((screen - size) / 2.0).to_pos2()
+fn centred(area: Rect, size: Vec2) -> Pos2 {
+    area.center() - size / 2.0
 }
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::Rect;
-
     use crate::domain::window::NormalPlacement;
 
     use super::*;
 
-    const SCREEN: Vec2 = vec2(1920.0, 1080.0);
+    const SCREEN: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1080.0));
+    /// A larger monitor to the right of the primary one.
+    const SECONDARY: Rect = Rect::from_min_max(pos2(1920.0, 0.0), pos2(5760.0, 2160.0));
 
     fn prefs() -> Preferences {
         Preferences {
@@ -274,6 +290,75 @@ mod tests {
     }
 
     #[test]
+    fn alert_is_centred_on_the_window_monitor() {
+        let commands = commands(
+            Some(View::Widget),
+            View::Alert,
+            &prefs(),
+            Some(SECONDARY),
+            150.0,
+        );
+
+        assert_has(
+            &commands,
+            &[ViewportCommand::OuterPosition(pos2(3640.0, 980.0))],
+        );
+    }
+
+    #[test]
+    fn unplaced_widget_goes_to_corner_of_window_monitor() {
+        // Left of and above the primary monitor.
+        let area = Rect::from_min_max(pos2(-1280.0, -1024.0), pos2(0.0, 0.0));
+        let commands = commands(
+            Some(View::Normal),
+            View::Widget,
+            &Preferences::default(),
+            Some(area),
+            150.0,
+        );
+
+        assert_has(
+            &commands,
+            &[ViewportCommand::OuterPosition(pos2(-216.0, -1008.0))],
+        );
+    }
+
+    #[test]
+    fn unplaced_normal_window_is_centred_on_window_monitor() {
+        let commands = commands(
+            Some(View::Widget),
+            View::Normal,
+            &Preferences::default(),
+            Some(SECONDARY),
+            150.0,
+        );
+
+        assert_has(
+            &commands,
+            &[ViewportCommand::OuterPosition(pos2(3630.0, 800.0))],
+        );
+    }
+
+    #[test]
+    fn alert_avoids_the_taskbar() {
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0));
+        let commands = commands(Some(View::Widget), View::Alert, &prefs(), Some(area), 150.0);
+
+        assert_has(
+            &commands,
+            &[ViewportCommand::OuterPosition(pos2(760.0, 420.0))],
+        );
+    }
+
+    #[test]
+    fn physical_area_becomes_points() {
+        assert_eq!(
+            area_in_points([-3840, 0, 0, 2160], 1.5),
+            Rect::from_min_max(pos2(-2560.0, 0.0), pos2(0.0, 1440.0))
+        );
+    }
+
+    #[test]
     fn normal_restores_decorations_and_size() {
         let commands = change(View::Widget, View::Normal, &prefs());
 
@@ -340,7 +425,7 @@ mod tests {
 
         let maximised = ViewportInfo {
             maximized: Some(true),
-            ..info(pos2(0.0, 0.0), SCREEN)
+            ..info(pos2(0.0, 0.0), SCREEN.size())
         };
         observe(&mut prefs, View::Normal, &maximised);
         assert!(prefs.normal.maximised);
@@ -368,6 +453,6 @@ mod tests {
 
         assert_eq!(height(0), height(1), "room for the empty message");
         assert_eq!(height(3) - height(2), WIDGET_ROW);
-        assert_eq!(height(100), SCREEN.y - 2.0 * WIDGET_MARGIN);
+        assert_eq!(height(100), SCREEN.height() - 2.0 * WIDGET_MARGIN);
     }
 }

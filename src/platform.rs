@@ -7,7 +7,7 @@ mod session;
 mod sound;
 
 pub use instance::{SingleInstance, WAIT_FOR_WINDOW, show_existing_window};
-pub use monitor::is_on_screen;
+pub use monitor::{is_on_screen, work_area};
 pub use session::is_session_locked;
 pub use sound::SystemSound;
 

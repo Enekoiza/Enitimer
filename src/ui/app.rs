@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, DragValue, Id, Key, Layout, Modal, RichText, ScrollArea, TextEdit,
-    UserAttentionType, ViewportCommand,
+    self, Align, Button, DragValue, Id, Key, Layout, Modal, Pos2, Rect, RichText, ScrollArea,
+    TextEdit, UserAttentionType, ViewportCommand,
 };
 use jiff::tz::TimeZone;
 
@@ -43,6 +43,9 @@ pub struct App {
     /// Placements reported before this belong to the previous view.
     observe_from: Option<Instant>,
     settle: Settle,
+    /// Where the window last was while not minimised, in physical pixels; tells
+    /// which monitor it is on.
+    last_outer_px: Option<[i32; 4]>,
 }
 
 impl App {
@@ -76,6 +79,7 @@ impl App {
             view: None,
             observe_from: None,
             settle: Settle::default(),
+            last_outer_px: None,
         }
     }
 
@@ -96,6 +100,7 @@ impl App {
 
         let expired = self.state.tick(now);
         let ringing = !self.state.countdowns().ringing().is_empty();
+        self.remember_outer(ctx);
         let changed = self.show_view(ctx, mode::view(self.state.window().mode, ringing), now);
         if self.view == Some(View::Alert) && (changed || expired) {
             bring_to_front(ctx);
@@ -122,15 +127,35 @@ impl App {
         self.state.set_window(window);
     }
 
+    fn remember_outer(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point();
+        // There is no rectangle while minimised, so the last known one is kept.
+        if let Some(rect) = ctx.input(|input| input.viewport().outer_rect) {
+            let px = rect * ppp;
+            self.last_outer_px = Some([
+                px.min.x.round() as i32,
+                px.min.y.round() as i32,
+                px.max.x.round() as i32,
+                px.max.y.round() as i32,
+            ]);
+        }
+    }
+
     /// Reshapes the window if `target` is not what it shows. Returns whether it
     /// did.
     fn show_view(&mut self, ctx: &egui::Context, target: View, now: Now) -> bool {
         if self.view == Some(target) {
             return false;
         }
-        let monitor = ctx.input(|input| input.viewport().monitor_size);
-        let height = mode::widget_height(self.state.countdowns().items().len(), monitor);
-        for command in mode::commands(self.view, target, &self.state.window(), monitor, height) {
+        let ppp = ctx.pixels_per_point();
+        let area = platform::work_area(self.last_outer_px)
+            .map(|px| mode::area_in_points(px, ppp))
+            .or_else(|| {
+                ctx.input(|input| input.viewport().monitor_size)
+                    .map(|size| Rect::from_min_size(Pos2::ZERO, size))
+            });
+        let height = mode::widget_height(self.state.countdowns().items().len(), area);
+        for command in mode::commands(self.view, target, &self.state.window(), area, height) {
             ctx.send_viewport_cmd(command);
         }
         self.view = Some(target);
