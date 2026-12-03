@@ -18,16 +18,15 @@ pub struct PrototypeApp {
 
 impl PrototypeApp {
     pub fn new(ctx: &egui::Context) -> Self {
-        wake_after(ctx, TIMER_DURATION);
+        let countdown = Countdown::new(TIMER_DURATION, Instant::now());
+        wake_at(ctx, countdown.target());
 
-        Self {
-            countdown: Countdown::new(TIMER_DURATION, Instant::now()),
-        }
+        Self { countdown }
     }
 
     fn restart(&mut self, ctx: &egui::Context) {
         self.countdown.restart(Instant::now());
-        wake_after(ctx, TIMER_DURATION);
+        wake_at(ctx, self.countdown.target());
         ctx.request_repaint();
     }
 }
@@ -92,13 +91,25 @@ impl eframe::App for PrototypeApp {
     }
 }
 
-/// Wakes the UI from a background thread, so expiry does not depend on repaints.
-fn wake_after(ctx: &egui::Context, delay: Duration) {
+/// Wakes the UI from a background thread once `target` has been reached,
+/// so expiry does not depend on repaints.
+fn wake_at(ctx: &egui::Context, target: Instant) {
     let ctx = ctx.clone();
     thread::spawn(move || {
-        thread::sleep(delay);
+        sleep_until(target);
         ctx.request_repaint();
     });
+}
+
+/// Sleeps until `target`, even if `thread::sleep` returns early.
+fn sleep_until(target: Instant) {
+    loop {
+        let left = target.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        thread::sleep(left);
+    }
 }
 
 fn bring_to_front(ctx: &egui::Context) {
@@ -117,5 +128,19 @@ fn until_next_second(remaining: Duration) -> Duration {
     match remaining.subsec_nanos() {
         0 => Duration::from_secs(1),
         nanos => Duration::from_nanos(nanos.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_until_does_not_return_before_target() {
+        let target = Instant::now() + Duration::from_millis(20);
+
+        sleep_until(target);
+
+        assert!(Instant::now() >= target);
     }
 }

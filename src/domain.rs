@@ -18,6 +18,10 @@ impl Countdown {
         }
     }
 
+    pub fn target(&self) -> Instant {
+        self.target
+    }
+
     pub fn remaining(&self, now: Instant) -> Duration {
         self.target.saturating_duration_since(now)
     }
@@ -52,6 +56,14 @@ mod tests {
     use super::*;
 
     const TEN_SECONDS: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn target_is_start_plus_duration() {
+        let start = Instant::now();
+        let countdown = Countdown::new(TEN_SECONDS, start);
+
+        assert_eq!(countdown.target(), start + TEN_SECONDS);
+    }
 
     #[test]
     fn remaining_counts_down_to_target() {
