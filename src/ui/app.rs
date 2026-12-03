@@ -120,9 +120,10 @@ impl App {
 
     fn discard_offscreen(&mut self, pixels_per_point: f32) {
         let mut window = self.state.window();
-        window.discard_offscreen(|[x, y]| {
-            // Rounding to whole pixels is all the precision needed here.
-            platform::is_on_screen((x * pixels_per_point) as i32, (y * pixels_per_point) as i32)
+        // Each position is checked at the scale of the monitor it was saved on;
+        // whole pixels are all the precision needed here.
+        window.discard_offscreen(pixels_per_point, |[x, y]| {
+            platform::is_on_screen(x.round() as i32, y.round() as i32)
         });
         self.state.set_window(window);
     }
@@ -155,7 +156,7 @@ impl App {
                     .map(|size| Rect::from_min_size(Pos2::ZERO, size))
             });
         let height = mode::widget_height(self.state.countdowns().items().len(), area);
-        for command in mode::commands(self.view, target, &self.state.window(), area, height) {
+        for command in mode::commands(self.view, target, &self.state.window(), area, height, ppp) {
             ctx.send_viewport_cmd(command);
         }
         self.view = Some(target);
@@ -169,7 +170,9 @@ impl App {
         };
         if self.observe_from.is_none_or(|from| now.mono >= from) {
             let mut window = self.state.window();
-            ctx.input(|input| mode::observe(&mut window, view, input.viewport()));
+            ctx.input(|input| {
+                mode::observe(&mut window, view, input.viewport(), input.pixels_per_point)
+            });
             if window != self.state.window() {
                 self.state.set_window(window);
                 self.settle.changed(now.mono);

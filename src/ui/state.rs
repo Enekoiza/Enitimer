@@ -167,7 +167,7 @@ mod tests {
 
     use super::*;
     use crate::domain::countdown::Countdown;
-    use crate::domain::window::Mode;
+    use crate::domain::window::{Mode, Position};
     use crate::storage::tests::TempDir;
 
     fn start() -> Now {
@@ -333,12 +333,15 @@ mod tests {
         let dir = TempDir::new("placement");
         let mut state = state_in(&dir);
         let mut window = state.window();
-        window.widget = Some([10.0, 20.0]);
+        window.widget = Some(Position::new([10.0, 20.0], 1.0));
 
         state.set_window(window);
         assert_eq!(state_in(&dir).window().widget, None);
         state.save_window();
 
-        assert_eq!(state_in(&dir).window().widget, Some([10.0, 20.0]));
+        assert_eq!(
+            state_in(&dir).window().widget,
+            Some(Position::new([10.0, 20.0], 1.0))
+        );
     }
 }

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{Pos2, Rect, Vec2, ViewportCommand, ViewportInfo, WindowLevel, pos2, vec2};
 
-use crate::domain::window::{Mode, Preferences};
+use crate::domain::window::{Mode, Position, Preferences};
 
 pub const NORMAL_SIZE: Vec2 = vec2(420.0, 560.0);
 pub const NORMAL_MIN_SIZE: Vec2 = vec2(360.0, 480.0);
@@ -53,13 +53,15 @@ pub fn view(mode: Mode, ringing: bool) -> View {
 
 /// What to ask of the window to turn it into `to`. `from` is `None` when the
 /// app has just started. `area` is the work area of the window's monitor, in
-/// points, with its origin.
+/// points, with its origin. `pixels_per_point` is the window's current scale,
+/// with which egui-winit converts `OuterPosition`.
 pub fn commands(
     from: Option<View>,
     to: View,
     prefs: &Preferences,
     area: Option<Rect>,
     widget_height: f32,
+    pixels_per_point: f32,
 ) -> Vec<ViewportCommand> {
     let mut commands = Vec::new();
     if from == Some(View::Normal) && to != View::Normal {
@@ -67,11 +69,14 @@ pub fn commands(
     }
 
     match to {
-        View::Normal => normal(&mut commands, from, prefs, area),
+        View::Normal => normal(&mut commands, from, prefs, area, pixels_per_point),
         View::Widget => {
             let size = vec2(WIDGET_WIDTH, widget_height);
             floating(&mut commands, size);
-            let position = prefs.widget.map(Pos2::from).or_else(|| {
+            let saved = prefs
+                .widget
+                .map(|p| Pos2::from(p.points_at(pixels_per_point)));
+            let position = saved.or_else(|| {
                 area.map(|area| {
                     pos2(
                         area.right() - WIDGET_WIDTH - WIDGET_MARGIN,
@@ -109,6 +114,7 @@ fn normal(
     from: Option<View>,
     prefs: &Preferences,
     area: Option<Rect>,
+    pixels_per_point: f32,
 ) {
     // At startup the window already has its default shape.
     let changing = from.is_some();
@@ -117,10 +123,13 @@ fn normal(
         .size
         .map(Vec2::from)
         .or(changing.then_some(NORMAL_SIZE));
-    let position = saved.position.map(Pos2::from).or_else(|| {
-        area.filter(|_| changing)
-            .map(|area| centred(area, size.unwrap_or(NORMAL_SIZE)))
-    });
+    let position = saved
+        .position
+        .map(|p| Pos2::from(p.points_at(pixels_per_point)))
+        .or_else(|| {
+            area.filter(|_| changing)
+                .map(|area| centred(area, size.unwrap_or(NORMAL_SIZE)))
+        });
 
     commands.extend([
         ViewportCommand::Decorations(true),
@@ -136,15 +145,20 @@ fn normal(
 }
 
 /// Records where the user has put the window while showing `view`.
-pub fn observe(prefs: &mut Preferences, view: View, info: &ViewportInfo) {
+pub fn observe(prefs: &mut Preferences, view: View, info: &ViewportInfo, pixels_per_point: f32) {
     // A minimised window reports a position far outside the screen.
     if info.minimized == Some(true) {
         return;
     }
-    let position = info.outer_rect.map(|rect| rect.min.into());
+    let position = info
+        .outer_rect
+        .map(|rect| Position::new(rect.min.into(), pixels_per_point));
     match view {
         View::Normal => {
-            prefs.normal.maximised = info.maximized == Some(true);
+            // Unknown (only on macOS) keeps what was last seen.
+            if let Some(maximised) = info.maximized {
+                prefs.normal.maximised = maximised;
+            }
             // Keep the shape to go back to when it is no longer maximised.
             if !prefs.normal.maximised {
                 prefs.normal.position = position.or(prefs.normal.position);
@@ -207,16 +221,16 @@ mod tests {
         Preferences {
             mode: Mode::Normal,
             normal: NormalPlacement {
-                position: Some([100.0, 80.0]),
+                position: Some(Position::new([100.0, 80.0], 1.0)),
                 size: Some([500.0, 600.0]),
                 maximised: false,
             },
-            widget: Some([1500.0, 40.0]),
+            widget: Some(Position::new([1500.0, 40.0], 1.0)),
         }
     }
 
     fn change(from: View, to: View, prefs: &Preferences) -> Vec<ViewportCommand> {
-        commands(Some(from), to, prefs, Some(SCREEN), 150.0)
+        commands(Some(from), to, prefs, Some(SCREEN), 150.0, 1.0)
     }
 
     fn assert_has(commands: &[ViewportCommand], expected: &[ViewportCommand]) {
@@ -297,6 +311,7 @@ mod tests {
             &prefs(),
             Some(SECONDARY),
             150.0,
+            1.0,
         );
 
         assert_has(
@@ -315,6 +330,7 @@ mod tests {
             &Preferences::default(),
             Some(area),
             150.0,
+            1.0,
         );
 
         assert_has(
@@ -331,6 +347,7 @@ mod tests {
             &Preferences::default(),
             Some(SECONDARY),
             150.0,
+            1.0,
         );
 
         assert_has(
@@ -342,7 +359,14 @@ mod tests {
     #[test]
     fn alert_avoids_the_taskbar() {
         let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1040.0));
-        let commands = commands(Some(View::Widget), View::Alert, &prefs(), Some(area), 150.0);
+        let commands = commands(
+            Some(View::Widget),
+            View::Alert,
+            &prefs(),
+            Some(area),
+            150.0,
+            1.0,
+        );
 
         assert_has(
             &commands,
@@ -406,30 +430,85 @@ mod tests {
         let mut prefs = prefs();
         let moved = info(pos2(30.0, 40.0), vec2(700.0, 800.0));
 
-        observe(&mut prefs, View::Widget, &moved);
-        assert_eq!(prefs.widget, Some([30.0, 40.0]));
-        assert_eq!(prefs.normal.position, Some([100.0, 80.0]));
+        observe(&mut prefs, View::Widget, &moved, 1.0);
+        assert_eq!(prefs.widget, Some(Position::new([30.0, 40.0], 1.0)));
+        assert_eq!(
+            prefs.normal.position,
+            Some(Position::new([100.0, 80.0], 1.0))
+        );
 
-        observe(&mut prefs, View::Normal, &moved);
-        assert_eq!(prefs.normal.position, Some([30.0, 40.0]));
+        observe(&mut prefs, View::Normal, &moved, 1.0);
+        assert_eq!(
+            prefs.normal.position,
+            Some(Position::new([30.0, 40.0], 1.0))
+        );
         assert_eq!(prefs.normal.size, Some([700.0, 800.0]));
 
         let before = prefs;
-        observe(&mut prefs, View::Alert, &info(pos2(1.0, 1.0), ALERT_SIZE));
+        observe(
+            &mut prefs,
+            View::Alert,
+            &info(pos2(1.0, 1.0), ALERT_SIZE),
+            1.0,
+        );
         let minimised = ViewportInfo {
             minimized: Some(true),
             ..info(pos2(-32000.0, -32000.0), vec2(0.0, 0.0))
         };
-        observe(&mut prefs, View::Normal, &minimised);
+        observe(&mut prefs, View::Normal, &minimised, 1.0);
         assert_eq!(prefs, before);
 
         let maximised = ViewportInfo {
             maximized: Some(true),
             ..info(pos2(0.0, 0.0), SCREEN.size())
         };
-        observe(&mut prefs, View::Normal, &maximised);
+        observe(&mut prefs, View::Normal, &maximised, 1.0);
         assert!(prefs.normal.maximised);
         assert_eq!(prefs.normal.size, Some([700.0, 800.0]));
+    }
+
+    #[test]
+    fn saved_position_keeps_its_monitor_scale() {
+        let mut prefs = prefs();
+        prefs.widget = Some(Position::new([1500.0, 40.0], 2.0));
+        prefs.normal.position = Some(Position::new([100.0, 80.0], 2.0));
+
+        assert_has(
+            &change(View::Normal, View::Widget, &prefs),
+            &[ViewportCommand::OuterPosition(pos2(3000.0, 80.0))],
+        );
+        assert_has(
+            &change(View::Widget, View::Normal, &prefs),
+            &[ViewportCommand::OuterPosition(pos2(200.0, 160.0))],
+        );
+    }
+
+    #[test]
+    fn observe_records_the_scale() {
+        let mut prefs = prefs();
+        let moved = info(pos2(30.0, 40.0), vec2(200.0, 150.0));
+
+        observe(&mut prefs, View::Widget, &moved, 1.5);
+
+        assert_eq!(prefs.widget, Some(Position::new([30.0, 40.0], 1.5)));
+    }
+
+    #[test]
+    fn unknown_maximised_state_is_kept() {
+        let mut prefs = prefs();
+        prefs.normal.maximised = true;
+        let before = prefs;
+
+        observe(
+            &mut prefs,
+            View::Normal,
+            &info(pos2(5.0, 5.0), SCREEN.size()),
+            1.0,
+        );
+
+        assert!(prefs.normal.maximised);
+        assert_eq!(prefs.normal.position, before.normal.position);
+        assert_eq!(prefs.normal.size, before.normal.size);
     }
 
     #[test]

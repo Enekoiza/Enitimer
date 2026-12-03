@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::countdown::{Countdown, Kind, Now};
 use crate::domain::list::Countdowns;
-use crate::domain::window::{Mode, NormalPlacement, Preferences};
+use crate::domain::window::{Mode, NormalPlacement, Position, Preferences};
 
 const VERSION: u32 = 1;
 
@@ -35,6 +35,8 @@ struct WindowRecord {
     size: Option<[f32; 2]>,
     maximised: bool,
     widget_position: Option<[f32; 2]>,
+    position_pixels_per_point: Option<f32>,
+    widget_pixels_per_point: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -210,21 +212,35 @@ fn preferences(record: WindowRecord) -> Preferences {
             Mode::Normal
         },
         normal: NormalPlacement {
-            position: record.position,
+            position: record.position.map(|points| Position {
+                points,
+                pixels_per_point: valid_scale(record.position_pixels_per_point),
+            }),
             size: record.size,
             maximised: record.maximised,
         },
-        widget: record.widget_position,
+        widget: record.widget_position.map(|points| Position {
+            points,
+            pixels_per_point: valid_scale(record.widget_pixels_per_point),
+        }),
     }
 }
 
+fn valid_scale(scale: Option<f32>) -> Option<f32> {
+    scale.filter(|scale| scale.is_finite() && *scale > 0.0)
+}
+
 fn window_record(window: &Preferences) -> WindowRecord {
+    let position = window.normal.position;
+    let widget = window.widget;
     WindowRecord {
         widget_mode: window.mode == Mode::Widget,
-        position: window.normal.position,
+        position: position.map(|position| position.points),
         size: window.normal.size,
         maximised: window.normal.maximised,
-        widget_position: window.widget,
+        widget_position: widget.map(|position| position.points),
+        position_pixels_per_point: position.and_then(|position| position.pixels_per_point),
+        widget_pixels_per_point: widget.and_then(|position| position.pixels_per_point),
     }
 }
 
@@ -255,7 +271,7 @@ pub mod tests {
     use super::*;
     use crate::domain::countdown::Countdown;
     use crate::domain::list::Spec;
-    use crate::domain::window::{Mode, NormalPlacement};
+    use crate::domain::window::{Mode, NormalPlacement, Position};
 
     /// A directory of its own for each test, removed on drop.
     pub struct TempDir(PathBuf);
@@ -511,11 +527,11 @@ pub mod tests {
         let prefs = Preferences {
             mode: Mode::Widget,
             normal: NormalPlacement {
-                position: Some([100.0, 80.0]),
+                position: Some(Position::new([100.0, 80.0], 1.5)),
                 size: Some([500.0, 600.0]),
                 maximised: true,
             },
-            widget: Some([1500.0, 40.0]),
+            widget: Some(Position::new([1500.0, 40.0], 2.0)),
         };
 
         storage.save(&sample(start()), &prefs).unwrap();
@@ -532,5 +548,25 @@ pub mod tests {
 
         assert_eq!(loaded.warning, None);
         assert_eq!(loaded.window, Preferences::default());
+    }
+
+    #[test]
+    fn position_without_scale_loads_unscaled() {
+        let dir = TempDir::new("unscaled");
+        let old = r#"{"version":1,"countdowns":[],"window":{"position":[100.0,80.0],
+            "widget_position":[1500.0,40.0],"widget_pixels_per_point":0.0}}"#;
+        fs::write(dir.file(), old).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        let unscaled = |points| {
+            Some(Position {
+                points,
+                pixels_per_point: None,
+            })
+        };
+        assert_eq!(loaded.window.normal.position, unscaled([100.0, 80.0]));
+        assert_eq!(loaded.window.widget, unscaled([1500.0, 40.0]));
     }
 }
