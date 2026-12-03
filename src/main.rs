@@ -1,24 +1,21 @@
-mod app;
 mod domain;
 mod scheduler;
 mod storage;
+mod ui;
 
 use eframe::egui::ViewportBuilder;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([220.0, 140.0])
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top(),
+            .with_inner_size([420.0, 560.0])
+            .with_min_inner_size([360.0, 480.0]),
         ..Default::default()
     };
 
     eframe::run_native(
         "EniTimer",
         options,
-        Box::new(|cc| Ok(Box::new(app::PrototypeApp::new(&cc.egui_ctx)))),
+        Box::new(|cc| Ok(Box::new(ui::app::App::new(&cc.egui_ctx)))),
     )
 }

@@ -1,0 +1,269 @@
+//! What the window can do, independent of how it is drawn.
+
+use std::path::PathBuf;
+
+use jiff::tz::TimeZone;
+
+use crate::domain::countdown::{Countdown, Now};
+use crate::domain::draft::{Draft, DraftError};
+use crate::domain::list::Countdowns;
+use crate::storage::{LoadWarning, Storage};
+
+pub struct AppState {
+    countdowns: Countdowns,
+    /// `None` when saving would be impossible or would destroy a file.
+    storage: Option<Storage>,
+    pending_delete: Option<u64>,
+    load_message: Option<&'static str>,
+    save_message: Option<&'static str>,
+}
+
+impl AppState {
+    pub fn load(path: Option<PathBuf>, now: Now) -> Self {
+        let Some(storage) = path.map(Storage::new) else {
+            return Self::new(
+                Countdowns::default(),
+                None,
+                Some("No se encuentra %APPDATA%: los cambios no se guardarán."),
+            );
+        };
+        let loaded = storage.load(now);
+        let message = loaded.warning.map(|warning| match warning {
+            LoadWarning::Corrupt => {
+                "El archivo de datos estaba dañado. Se ha conservado con otro nombre."
+            }
+            LoadWarning::UnknownVersion => {
+                "El archivo de datos es de otra versión. Se ha conservado con otro nombre."
+            }
+            LoadWarning::Unreadable => {
+                "No se puede leer el archivo de datos: los cambios no se guardarán."
+            }
+        });
+        let storage = (loaded.warning != Some(LoadWarning::Unreadable)).then_some(storage);
+
+        Self::new(loaded.countdowns, storage, message)
+    }
+
+    fn new(
+        countdowns: Countdowns,
+        storage: Option<Storage>,
+        load_message: Option<&'static str>,
+    ) -> Self {
+        Self {
+            countdowns,
+            storage,
+            pending_delete: None,
+            load_message,
+            save_message: None,
+        }
+    }
+
+    pub fn countdowns(&self) -> &Countdowns {
+        &self.countdowns
+    }
+
+    /// A problem the user should know about.
+    pub fn message(&self) -> Option<&str> {
+        self.save_message.or(self.load_message)
+    }
+
+    pub fn create(&mut self, draft: &Draft, now: Now, zone: &TimeZone) -> Result<(), DraftError> {
+        let spec = draft.validate(now.utc, zone, None)?;
+        self.countdowns.add(spec, now);
+        self.save();
+        Ok(())
+    }
+
+    pub fn edit(
+        &mut self,
+        id: u64,
+        draft: &Draft,
+        now: Now,
+        zone: &TimeZone,
+    ) -> Result<(), DraftError> {
+        let current = self.countdowns.get(id).map(Countdown::target_utc);
+        let spec = draft.validate(now.utc, zone, current)?;
+        if self.countdowns.edit(id, spec, now) {
+            self.save();
+        }
+        Ok(())
+    }
+
+    pub fn request_delete(&mut self, id: u64) {
+        self.pending_delete = Some(id);
+    }
+
+    pub fn pending_delete(&self) -> Option<&Countdown> {
+        self.countdowns.get(self.pending_delete?)
+    }
+
+    pub fn confirm_delete(&mut self) {
+        if let Some(id) = self.pending_delete.take()
+            && self.countdowns.remove(id)
+        {
+            self.save();
+        }
+    }
+
+    pub fn cancel_delete(&mut self) {
+        self.pending_delete = None;
+    }
+
+    /// Returns `true` when something has just expired and needs attention.
+    pub fn tick(&mut self, now: Now) -> bool {
+        let expired = !self.countdowns.poll_expired(now).is_empty();
+        if expired {
+            self.save();
+        }
+        expired
+    }
+
+    fn save(&mut self) {
+        if let Some(storage) = &self.storage {
+            self.save_message = storage
+                .save(&self.countdowns)
+                .err()
+                .map(|_| "No se han podido guardar los cambios.");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::domain::countdown::Countdown;
+    use crate::storage::tests::TempDir;
+
+    fn start() -> Now {
+        Now {
+            mono: Instant::now(),
+            utc: "2026-01-01T10:00:00Z".parse().unwrap(),
+        }
+    }
+
+    fn timer(name: &str, minutes: u32) -> Draft {
+        Draft::Timer {
+            name: name.into(),
+            hours: 0,
+            minutes,
+            seconds: 0,
+        }
+    }
+
+    fn state_in(dir: &TempDir) -> AppState {
+        AppState::load(Some(dir.file()), start())
+    }
+
+    fn names(state: &AppState) -> Vec<&str> {
+        state
+            .countdowns()
+            .items()
+            .iter()
+            .map(Countdown::name)
+            .collect()
+    }
+
+    fn create(state: &mut AppState, name: &str) {
+        state
+            .create(&timer(name, 1), start(), &TimeZone::UTC)
+            .unwrap();
+    }
+
+    #[test]
+    fn create_saves() {
+        let dir = TempDir::new("create");
+        let mut state = state_in(&dir);
+
+        create(&mut state, "Pasta");
+
+        assert_eq!(names(&state_in(&dir)), ["Pasta"]);
+        assert_eq!(state.message(), None);
+        let rejected = state.create(&timer("Nada", 0), start(), &TimeZone::UTC);
+        assert_eq!(rejected, Err(DraftError::ZeroDuration));
+        assert_eq!(names(&state), ["Pasta"]);
+    }
+
+    #[test]
+    fn edit_saves() {
+        let dir = TempDir::new("edit");
+        let mut state = state_in(&dir);
+        create(&mut state, "Pasta");
+
+        state
+            .edit(1, &timer("Rice", 1), start(), &TimeZone::UTC)
+            .unwrap();
+
+        assert_eq!(names(&state_in(&dir)), ["Rice"]);
+    }
+
+    #[test]
+    fn delete_requires_confirmation() {
+        let dir = TempDir::new("delete");
+        let mut state = state_in(&dir);
+        create(&mut state, "Pasta");
+
+        state.request_delete(1);
+        assert_eq!(state.pending_delete().map(Countdown::name), Some("Pasta"));
+        state.cancel_delete();
+        state.confirm_delete();
+        assert_eq!(names(&state), ["Pasta"]);
+
+        state.request_delete(1);
+        state.confirm_delete();
+
+        assert!(state.pending_delete().is_none());
+        assert!(names(&state_in(&dir)).is_empty());
+    }
+
+    #[test]
+    fn expiry_saves_and_requests_front() {
+        let dir = TempDir::new("expiry");
+        let mut state = state_in(&dir);
+        create(&mut state, "Pasta");
+        let expired = Now {
+            mono: Instant::now() + Duration::from_secs(120),
+            utc: start().utc + Duration::from_secs(120),
+        };
+
+        assert!(!state.tick(start()));
+        assert!(state.tick(expired));
+        assert!(!state.tick(expired));
+
+        let saved = fs::read_to_string(dir.file()).unwrap();
+        assert!(saved.contains("\"finished\""));
+    }
+
+    #[test]
+    fn save_failure_is_reported() {
+        let dir = TempDir::new("failure");
+        let mut state = state_in(&dir);
+        let temporary = dir.file().with_file_name("countdowns.json.tmp");
+        fs::create_dir(&temporary).unwrap();
+
+        create(&mut state, "Pasta");
+
+        assert!(state.message().is_some());
+        assert_eq!(names(&state), ["Pasta"]);
+
+        fs::remove_dir(&temporary).unwrap();
+        create(&mut state, "Rice");
+
+        assert_eq!(state.message(), None);
+    }
+
+    #[test]
+    fn unreadable_file_is_not_overwritten() {
+        let dir = TempDir::new("unreadable");
+        // A directory cannot be read as a file.
+        fs::create_dir(dir.file()).unwrap();
+        let mut state = state_in(&dir);
+
+        create(&mut state, "Pasta");
+
+        assert!(state.message().is_some());
+        assert!(dir.file().is_dir());
+    }
+}
