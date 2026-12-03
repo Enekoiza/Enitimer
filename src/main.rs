@@ -1,5 +1,6 @@
 mod app;
 mod domain;
+mod storage;
 
 use eframe::egui::ViewportBuilder;
 
