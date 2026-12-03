@@ -2,13 +2,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod domain;
+mod platform;
 mod scheduler;
 mod storage;
 mod ui;
 
 use eframe::egui::ViewportBuilder;
 
+const APP_NAME: &str = "EniTimer";
+
 fn main() -> eframe::Result {
+    // A second copy would save over the first one's countdowns.
+    let Some(_instance) = platform::SingleInstance::claim() else {
+        platform::show_existing_window(APP_NAME, platform::WAIT_FOR_WINDOW);
+        return Ok(());
+    };
+
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([420.0, 560.0])
@@ -17,7 +26,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "EniTimer",
+        APP_NAME,
         options,
         Box::new(|cc| Ok(Box::new(ui::app::App::new(&cc.egui_ctx)))),
     )

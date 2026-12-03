@@ -43,7 +43,7 @@ impl App {
         }
     }
 
-    fn schedule(&self) {
+    fn schedule(&mut self) {
         self.scheduler
             .schedule(self.state.countdowns().next_deadlines());
     }

@@ -1,6 +1,8 @@
 //! One background thread that wakes the UI when a countdown expires, so that
 //! expiry does not depend on repaints.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -35,12 +37,18 @@ fn step(deadlines: Deadlines, now: Now) -> Step {
 /// Handle to the background thread, which ends when this is dropped.
 pub struct Scheduler {
     sender: Sender<Deadlines>,
+    /// What the thread was last given, as far as this side knows.
+    last: Deadlines,
+    /// Set by the thread when it fires and drops its deadlines.
+    forgotten: Arc<AtomicBool>,
 }
 
 impl Scheduler {
     /// `on_due` runs once for each scheduled set of deadlines that is reached.
     pub fn spawn(on_due: impl Fn() + Send + 'static) -> Self {
         let (sender, receiver) = mpsc::channel();
+        let forgotten = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&forgotten);
 
         thread::spawn(move || {
             let mut deadlines = Deadlines::default();
@@ -49,8 +57,9 @@ impl Scheduler {
                     Step::Idle => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     Step::Wait(wait) => receiver.recv_timeout(wait),
                     Step::Due => {
-                        on_due();
                         deadlines = Deadlines::default();
+                        flag.store(true, Ordering::SeqCst);
+                        on_due();
                         continue;
                     }
                 };
@@ -62,14 +71,31 @@ impl Scheduler {
             }
         });
 
-        Self { sender }
+        Self {
+            sender,
+            last: Deadlines::default(),
+            forgotten,
+        }
     }
 
-    /// Replaces whatever was scheduled before.
-    pub fn schedule(&self, deadlines: Deadlines) {
-        // Sending only fails if the thread has panicked, and then there is
-        // nothing left to wake.
-        let _ = self.sender.send(deadlines);
+    /// Replaces whatever was scheduled before. Unchanged deadlines are not
+    /// sent again unless the thread has fired since.
+    pub fn schedule(&mut self, deadlines: Deadlines) {
+        if self.needs_send(deadlines) {
+            // Sending only fails if the thread has panicked, and then there is
+            // nothing left to wake.
+            let _ = self.sender.send(deadlines);
+        }
+    }
+
+    /// Whether `deadlines` must be sent: they changed, or the thread fired and
+    /// dropped the previous ones (resending is what keeps a wake-up from being
+    /// lost when the UI does not yet see the countdown as expired).
+    fn needs_send(&mut self, deadlines: Deadlines) -> bool {
+        let forgotten = self.forgotten.swap(false, Ordering::SeqCst);
+        let changed = deadlines != self.last;
+        self.last = deadlines;
+        forgotten || changed
     }
 }
 
@@ -133,7 +159,7 @@ mod tests {
 
     #[test]
     fn signals_due_deadline() {
-        let (scheduler, signals) = spawn();
+        let (mut scheduler, signals) = spawn();
         let deadlines = in_mono(Duration::from_millis(30));
 
         scheduler.schedule(deadlines);
@@ -146,11 +172,34 @@ mod tests {
 
     #[test]
     fn picks_up_new_deadline() {
-        let (scheduler, signals) = spawn();
+        let (mut scheduler, signals) = spawn();
         scheduler.schedule(in_mono(Duration::from_secs(3_600)));
 
         scheduler.schedule(in_mono(Duration::from_millis(30)));
 
+        assert!(signals.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn skips_unchanged_deadlines() {
+        let (mut scheduler, _signals) = spawn();
+        let far = in_mono(Duration::from_secs(3_600));
+
+        assert!(!scheduler.needs_send(Deadlines::default()));
+        assert!(scheduler.needs_send(far));
+        assert!(!scheduler.needs_send(far));
+        assert!(scheduler.needs_send(Deadlines::default()));
+    }
+
+    #[test]
+    fn resends_unchanged_deadlines_after_they_fire() {
+        let (mut scheduler, signals) = spawn();
+        let deadlines = in_mono(Duration::from_millis(30));
+
+        scheduler.schedule(deadlines);
+        assert!(signals.recv_timeout(Duration::from_secs(5)).is_ok());
+
+        scheduler.schedule(deadlines);
         assert!(signals.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 }
