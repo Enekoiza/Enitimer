@@ -1,6 +1,7 @@
 //! Connects the state to the window: which view is shown, the alarm and the
 //! normal window with its list, form and delete confirmation.
 
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -9,17 +10,18 @@ use eframe::egui::{
 };
 use jiff::tz::TimeZone;
 
-use crate::alarm::Alarm;
-use crate::domain::countdown::{Countdown, Now};
-use crate::domain::window::Mode;
-use crate::platform;
+use crate::alarm::{Alarm, Notices};
+use crate::domain::countdown::{Countdown, Kind, Now};
+use crate::domain::window::{Mode, SnoozeMinutes};
+use crate::platform::{self, ShellEvent, Tray};
 use crate::scheduler::Scheduler;
 use crate::storage::Storage;
+use crate::ui::alert::{self, AlertAction};
 use crate::ui::editor::Editor;
 use crate::ui::mode::{self, Settle, View};
+use crate::ui::remaining_text;
 use crate::ui::state::AppState;
 use crate::ui::widget::{self, WidgetAction};
-use crate::ui::{alert, remaining_text};
 
 /// How often the session lock is checked while an alarm is pending.
 const ALARM_POLL: Duration = Duration::from_secs(1);
@@ -27,6 +29,9 @@ const ALARM_POLL: Duration = Duration::from_secs(1);
 const RESHAPE_GRACE: Duration = Duration::from_millis(500);
 
 enum Action {
+    Pause(u64),
+    Resume(u64),
+    Restart(u64),
     Edit(u64),
     Delete(u64),
 }
@@ -35,6 +40,7 @@ pub struct App {
     state: AppState,
     scheduler: Scheduler,
     alarm: Alarm,
+    notices: Notices,
     is_locked: Box<dyn Fn() -> bool>,
     zone: TimeZone,
     editor: Option<Editor>,
@@ -46,26 +52,53 @@ pub struct App {
     /// Where the window last was while not minimised, in physical pixels; tells
     /// which monitor it is on.
     last_outer_px: Option<[i32; 4]>,
+    /// Requests from the tray and from a second copy.
+    events: Receiver<ShellEvent>,
+    /// Closing only hides the window if there is a way to bring it back.
+    has_tray: bool,
+    /// Held so that the icon stays.
+    tray: Option<Tray>,
+    hidden: bool,
+    /// The window was only shown for an alarm.
+    hide_after_alarm: bool,
+    quitting: bool,
 }
 
 impl App {
     pub fn new(ctx: &egui::Context) -> Self {
         ctx.set_theme(egui::Theme::Dark);
 
+        let (sender, events) = mpsc::channel();
+        let repaint = ctx.clone();
+        let on_event = move |event| {
+            // Only fails once the app is gone.
+            let _ = sender.send(event);
+            repaint.request_repaint();
+        };
+        let on_show = on_event.clone();
+        platform::listen_for_show(move || on_show(ShellEvent::Open));
+        let tray = Tray::new(on_event);
+
         let waker = ctx.clone();
-        Self::with(
+        let mut app = Self::with(
             AppState::load(Storage::default_path(), Now::read()),
             Scheduler::spawn(move || waker.request_repaint()),
             Alarm::new(Box::new(platform::SystemSound)),
+            Notices::new(Box::new(platform::Toasts::new())),
             Box::new(platform::is_session_locked),
             TimeZone::system(),
-        )
+        );
+        app.events = events;
+        app.has_tray = tray.is_some();
+        app.tray = tray;
+        app
     }
 
     fn with(
         state: AppState,
         scheduler: Scheduler,
         alarm: Alarm,
+        notices: Notices,
         is_locked: Box<dyn Fn() -> bool>,
         zone: TimeZone,
     ) -> Self {
@@ -73,6 +106,7 @@ impl App {
             state,
             scheduler,
             alarm,
+            notices,
             is_locked,
             zone,
             editor: None,
@@ -80,6 +114,12 @@ impl App {
             observe_from: None,
             settle: Settle::default(),
             last_outer_px: None,
+            events: mpsc::channel().1,
+            has_tray: false,
+            tray: None,
+            hidden: false,
+            hide_after_alarm: false,
+            quitting: false,
         }
     }
 
@@ -92,6 +132,47 @@ impl App {
         self.state.set_mode(Mode::Widget);
     }
 
+    fn show_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        self.hidden = false;
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        // Placement is not tracked while hidden, so it is written now.
+        self.state.save_window();
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.hidden = true;
+    }
+
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Requests from outside the window, including the one to close it.
+    fn handle_requests(&mut self, ctx: &egui::Context, ringing: bool) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                ShellEvent::Open => {
+                    self.show_window(ctx);
+                    self.hide_after_alarm = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                ShellEvent::Quit => self.quit(ctx),
+            }
+        }
+
+        let closing = ctx.input(|input| input.viewport().close_requested());
+        if closing && self.has_tray && !self.quitting {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            // A pending alarm is only silenced by stopping or snoozing it.
+            if !ringing {
+                self.hide_window(ctx);
+            }
+        }
+    }
+
     /// Everything that does not draw. Returns when it needs to run again.
     fn update(&mut self, ctx: &egui::Context, now: Now) -> Option<Duration> {
         if self.view.is_none() {
@@ -100,6 +181,11 @@ impl App {
 
         let expired = self.state.tick(now);
         let ringing = !self.state.countdowns().ringing().is_empty();
+        self.handle_requests(ctx, ringing);
+        if ringing && self.hidden {
+            self.show_window(ctx);
+            self.hide_after_alarm = true;
+        }
         self.remember_outer(ctx);
         let changed = self.show_view(ctx, mode::view(self.state.window().mode, ringing), now);
         if self.view == Some(View::Alert) && (changed || expired) {
@@ -108,7 +194,20 @@ impl App {
 
         let locked = ringing && (self.is_locked)();
         self.alarm.update(ringing, locked);
-        self.track_placement(ctx, now);
+        let pending: Vec<(u64, &str)> = self
+            .state
+            .countdowns()
+            .ringing()
+            .into_iter()
+            .map(|countdown| (countdown.id(), countdown.name()))
+            .collect();
+        self.notices.update(&pending, locked);
+        if !ringing && std::mem::take(&mut self.hide_after_alarm) {
+            self.hide_window(ctx);
+        }
+        if !self.hidden {
+            self.track_placement(ctx, now);
+        }
         self.schedule();
 
         ringing
@@ -187,13 +286,40 @@ impl App {
         match self.view.unwrap_or(View::Normal) {
             View::Normal => self.normal(ui, now),
             View::Widget => self.widget(ui, now),
-            View::Alert => {
-                if alert::show(ui, &self.state.countdowns().ringing(), now) {
-                    self.state.stop_alarm();
-                    ui.ctx().request_repaint();
-                }
+            View::Alert => self.alert(ui, now),
+        }
+    }
+
+    fn alert(&mut self, ui: &mut egui::Ui, now: Now) {
+        let mut minutes = self.state.window().snooze.get();
+        let ringing = self.state.countdowns().ringing();
+        let action = alert::show(ui, &ringing, &mut minutes, now);
+        self.state.set_snooze_minutes(SnoozeMinutes::new(minutes));
+        if let Some(action) = action {
+            self.on_alert(action, minutes, now);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn on_alert(&mut self, action: AlertAction, minutes: u32, now: Now) {
+        match action {
+            AlertAction::Stop => self.state.stop_alarm(),
+            AlertAction::Snooze => {
+                self.state.set_snooze_minutes(SnoozeMinutes::new(minutes));
+                self.state.snooze_alarm(now);
             }
         }
+    }
+
+    /// Time until a displayed countdown changes, if any is running.
+    fn next_change(&self, now: Now) -> Option<Duration> {
+        self.state
+            .countdowns()
+            .items()
+            .iter()
+            .filter(|countdown| !countdown.is_finished() && !countdown.is_paused())
+            .map(|countdown| until_next_second(countdown.remaining(now)))
+            .min()
     }
 
     fn normal(&mut self, ui: &mut egui::Ui, now: Now) {
@@ -229,7 +355,7 @@ impl App {
                 self.state.set_mode(Mode::Normal);
                 ui.ctx().request_repaint();
             }
-            Some(WidgetAction::Quit) => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
+            Some(WidgetAction::Quit) => self.quit(ui.ctx()),
             None => {}
         }
     }
@@ -247,6 +373,9 @@ impl App {
         });
 
         match action {
+            Some(Action::Pause(id)) => self.state.pause(id, now),
+            Some(Action::Resume(id)) => self.state.resume(id, now),
+            Some(Action::Restart(id)) => self.state.restart(id, now),
             Some(Action::Edit(id)) => {
                 self.editor = self
                     .state
@@ -408,15 +537,7 @@ impl eframe::App for App {
         // The actions above may have changed what expires next.
         self.schedule();
 
-        let next_change = self
-            .state
-            .countdowns()
-            .items()
-            .iter()
-            .filter(|countdown| !countdown.is_finished())
-            .map(|countdown| until_next_second(countdown.remaining(now)))
-            .min();
-        if let Some(delay) = next_change {
+        if let Some(delay) = self.next_change(now) {
             ctx.request_repaint_after(delay);
         }
     }
@@ -452,6 +573,27 @@ fn row(ui: &mut egui::Ui, countdown: &Countdown, now: Now, action: &mut Option<A
                 }
             });
         });
+        if matches!(countdown.kind(), Kind::Timer { .. }) {
+            timer_controls(ui, countdown, action);
+        }
+    });
+}
+
+fn timer_controls(ui: &mut egui::Ui, countdown: &Countdown, action: &mut Option<Action>) {
+    ui.horizontal(|ui| {
+        if countdown.is_paused() {
+            if ui.button("Reanudar").clicked() {
+                *action = Some(Action::Resume(countdown.id()));
+            }
+        } else if !countdown.is_finished() && ui.button("Pausar").clicked() {
+            *action = Some(Action::Pause(countdown.id()));
+        }
+        if ui.button("Reiniciar").clicked() {
+            *action = Some(Action::Restart(countdown.id()));
+        }
+        if countdown.is_paused() {
+            ui.weak("En pausa");
+        }
     });
 }
 
@@ -478,10 +620,12 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use eframe::egui::{Event, Modifiers, RawInput};
+    use std::sync::mpsc::Sender;
+
+    use eframe::egui::{Event, Modifiers, RawInput, ViewportEvent, ViewportId};
 
     use super::*;
-    use crate::alarm::Sound;
+    use crate::alarm::{Notifier, Sound};
     use crate::domain::draft::Draft;
 
     struct Recorder(Rc<RefCell<Vec<&'static str>>>);
@@ -496,7 +640,16 @@ mod tests {
         }
     }
 
+    struct Toasts(Rc<RefCell<Vec<String>>>);
+
+    impl Notifier for Toasts {
+        fn notify(&mut self, _title: &str, body: &str) {
+            self.0.borrow_mut().push(body.to_owned());
+        }
+    }
+
     struct Fakes {
+        toasts: Rc<RefCell<Vec<String>>>,
         sound: Rc<RefCell<Vec<&'static str>>>,
         locked: Rc<Cell<bool>>,
     }
@@ -504,6 +657,7 @@ mod tests {
     /// Without a storage path, nothing is written to disk.
     fn app_with_fakes() -> (App, Fakes) {
         let fakes = Fakes {
+            toasts: Rc::default(),
             sound: Rc::default(),
             locked: Rc::default(),
         };
@@ -512,6 +666,7 @@ mod tests {
             AppState::load(None, Now::read()),
             Scheduler::spawn(|| {}),
             Alarm::new(Box::new(Recorder(Rc::clone(&fakes.sound)))),
+            Notices::new(Box::new(Toasts(Rc::clone(&fakes.toasts)))),
             Box::new(move || locked.get()),
             TimeZone::UTC,
         );
@@ -692,5 +847,218 @@ mod tests {
         // Neither saved by Enter, nor was the alarm stopped by it.
         assert_eq!(names(&app), ["Pasta"]);
         assert_eq!(app.state.countdowns().ringing().len(), 1);
+    }
+
+    #[test]
+    fn snoozing_returns_to_previous_view_and_stops_sound() {
+        let ctx = egui::Context::default();
+        let (mut app, fakes) = app_with_fakes();
+        let now = Now::read();
+        add_minute_timer(&mut app, now);
+        app.pin();
+        update(&ctx, &mut app, later(now, 60));
+
+        app.on_alert(AlertAction::Snooze, 5, later(now, 60));
+        update(&ctx, &mut app, later(now, 61));
+
+        assert_eq!(app.view, Some(View::Widget));
+        assert_eq!(*fakes.sound.borrow(), ["start", "stop"]);
+    }
+
+    #[test]
+    fn snoozed_alarm_rings_again() {
+        let ctx = egui::Context::default();
+        let (mut app, fakes) = app_with_fakes();
+        let now = Now::read();
+        add_minute_timer(&mut app, now);
+        update(&ctx, &mut app, later(now, 60));
+        app.on_alert(AlertAction::Snooze, 5, later(now, 60));
+        update(&ctx, &mut app, later(now, 61));
+
+        update(&ctx, &mut app, later(now, 360));
+
+        assert_eq!(app.view, Some(View::Alert));
+        assert_eq!(*fakes.sound.borrow(), ["start", "stop", "start"]);
+    }
+
+    #[test]
+    fn enter_does_not_snooze() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let now = Now::read();
+        add_minute_timer(&mut app, now);
+        update(&ctx, &mut app, later(now, 60));
+
+        for _ in 0..2 {
+            ctx.run_ui(enter(), |ui| app.draw(ui, later(now, 60)))
+                .drop_without_applying_deltas();
+        }
+
+        assert_eq!(app.state.countdowns().ringing().len(), 1);
+    }
+
+    #[test]
+    fn paused_countdown_requests_no_repaint() {
+        let mut app = app();
+        let now = Now::read();
+        add_minute_timer(&mut app, now);
+        assert_eq!(app.next_change(now), Some(Duration::from_secs(1)));
+
+        app.state.pause(1, now);
+
+        assert_eq!(app.next_change(now), None);
+    }
+
+    #[test]
+    fn expiry_sends_one_toast() {
+        let ctx = egui::Context::default();
+        let (mut app, fakes) = app_with_fakes();
+        let now = Now::read();
+        add_minute_timer(&mut app, now);
+
+        update(&ctx, &mut app, later(now, 60));
+        update(&ctx, &mut app, later(now, 61));
+
+        assert_eq!(*fakes.toasts.borrow(), ["Pasta"]);
+    }
+
+    /// An app with a tray icon, past its first frame, and the sender that
+    /// stands in for the tray.
+    fn app_in_tray(ctx: &egui::Context, now: Now) -> (App, Sender<ShellEvent>) {
+        let mut app = app();
+        let (sender, events) = mpsc::channel();
+        app.events = events;
+        app.has_tray = true;
+        update(ctx, &mut app, now);
+        (app, sender)
+    }
+
+    /// Runs one frame and returns what was asked of the window.
+    fn commands(
+        ctx: &egui::Context,
+        app: &mut App,
+        now: Now,
+        input: RawInput,
+    ) -> Vec<ViewportCommand> {
+        let output = ctx.run_ui(input, |ui| {
+            app.update(ui.ctx(), now);
+        });
+        let commands = output.viewport_output[&ViewportId::ROOT].commands.clone();
+        output.drop_without_applying_deltas();
+        commands
+    }
+
+    fn close_request() -> RawInput {
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(ViewportEvent::Close);
+        input
+    }
+
+    const HIDE: ViewportCommand = ViewportCommand::Visible(false);
+    const SHOW: ViewportCommand = ViewportCommand::Visible(true);
+
+    #[test]
+    fn close_hides_to_tray() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, _tray) = app_in_tray(&ctx, now);
+
+        let sent = commands(&ctx, &mut app, now, close_request());
+
+        assert!(sent.contains(&ViewportCommand::CancelClose));
+        assert!(sent.contains(&HIDE));
+        assert!(app.hidden);
+    }
+
+    #[test]
+    fn quit_really_closes() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, tray) = app_in_tray(&ctx, now);
+        tray.send(ShellEvent::Quit).unwrap();
+
+        let sent = commands(&ctx, &mut app, now, RawInput::default());
+        assert!(sent.contains(&ViewportCommand::Close));
+
+        let sent = commands(&ctx, &mut app, now, close_request());
+        assert!(!sent.contains(&ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn close_quits_when_there_is_no_tray() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut app = app();
+        update(&ctx, &mut app, now);
+
+        let sent = commands(&ctx, &mut app, now, close_request());
+
+        assert!(!sent.contains(&ViewportCommand::CancelClose));
+        assert!(!sent.contains(&HIDE));
+    }
+
+    #[test]
+    fn close_cannot_dismiss_a_ringing_alarm() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, _tray) = app_in_tray(&ctx, now);
+        add_minute_timer(&mut app, now);
+        update(&ctx, &mut app, later(now, 60));
+
+        let sent = commands(&ctx, &mut app, later(now, 61), close_request());
+
+        assert!(sent.contains(&ViewportCommand::CancelClose));
+        assert!(!sent.contains(&HIDE));
+    }
+
+    #[test]
+    fn tray_open_shows_window() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, tray) = app_in_tray(&ctx, now);
+        commands(&ctx, &mut app, now, close_request());
+        tray.send(ShellEvent::Open).unwrap();
+
+        let sent = commands(&ctx, &mut app, now, RawInput::default());
+
+        assert!(sent.contains(&SHOW));
+        assert!(sent.contains(&ViewportCommand::Focus));
+        assert!(!app.hidden);
+    }
+
+    #[test]
+    fn alarm_shows_hidden_window() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, _tray) = app_in_tray(&ctx, now);
+        add_minute_timer(&mut app, now);
+        commands(&ctx, &mut app, now, close_request());
+
+        let sent = commands(&ctx, &mut app, later(now, 60), RawInput::default());
+
+        assert!(sent.contains(&SHOW));
+        assert_eq!(app.view, Some(View::Alert));
+        assert!(!app.hidden);
+    }
+
+    #[test]
+    fn stopping_alarm_hides_it_again() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, _tray) = app_in_tray(&ctx, now);
+        add_minute_timer(&mut app, now);
+        commands(&ctx, &mut app, now, close_request());
+        update(&ctx, &mut app, later(now, 60));
+        app.on_alert(AlertAction::Stop, 5, later(now, 60));
+
+        let sent = commands(&ctx, &mut app, later(now, 61), RawInput::default());
+
+        assert_eq!(sent.last(), Some(&HIDE), "after reshaping the window");
+        assert!(app.hidden);
     }
 }

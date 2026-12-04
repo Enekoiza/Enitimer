@@ -1,6 +1,8 @@
 //! How and where the user left the window. Positions and sizes are in logical
 //! points, as `[x, y]`; positions also carry the scale of their monitor.
 
+use std::time::Duration;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -47,12 +49,42 @@ pub struct NormalPlacement {
     pub maximised: bool,
 }
 
+/// How long "Posponer" silences the alarm, in whole minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnoozeMinutes(u32);
+
+impl SnoozeMinutes {
+    pub const MIN: u32 = 1;
+    pub const MAX: u32 = 120;
+
+    /// Values out of range are brought to the nearest limit.
+    pub fn new(minutes: u32) -> Self {
+        Self(minutes.clamp(Self::MIN, Self::MAX))
+    }
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+
+    pub fn duration(self) -> Duration {
+        Duration::from_secs(u64::from(self.0) * 60)
+    }
+}
+
+impl Default for SnoozeMinutes {
+    fn default() -> Self {
+        Self(5)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Preferences {
     pub mode: Mode,
     pub normal: NormalPlacement,
     /// The widget's position; its size follows its content.
     pub widget: Option<Position>,
+    /// The last snooze length chosen.
+    pub snooze: SnoozeMinutes,
 }
 
 impl Preferences {
@@ -80,6 +112,7 @@ mod tests {
                 maximised: false,
             },
             widget: Some(Position::new([100.0, 100.0], 1.0)),
+            snooze: SnoozeMinutes::default(),
         };
 
         prefs.discard_offscreen(1.0, |p| p[0] >= 0.0);
@@ -103,6 +136,7 @@ mod tests {
                 maximised: false,
             },
             widget: Some(Position::new([1000.0, 0.0], 2.0)),
+            snooze: SnoozeMinutes::default(),
         };
 
         prefs.discard_offscreen(1.0, |[x, _]| x < 1500.0);
@@ -123,5 +157,16 @@ mod tests {
             ..position
         };
         assert_eq!(unscaled.points_at(1.5), [1000.0, 500.0]);
+    }
+
+    #[test]
+    fn snooze_minutes_stay_in_range() {
+        assert_eq!(SnoozeMinutes::default().get(), 5);
+        assert_eq!(SnoozeMinutes::new(0).get(), 1);
+        assert_eq!(SnoozeMinutes::new(999).get(), 120);
+        assert_eq!(
+            SnoozeMinutes::new(2).duration(),
+            std::time::Duration::from_secs(120)
+        );
     }
 }

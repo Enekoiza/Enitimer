@@ -226,6 +226,7 @@ mod tests {
                 maximised: false,
             },
             widget: Some(Position::new([1500.0, 40.0], 1.0)),
+            snooze: Default::default(),
         }
     }
 

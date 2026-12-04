@@ -7,7 +7,7 @@ use jiff::tz::TimeZone;
 use crate::domain::countdown::{Countdown, Now};
 use crate::domain::draft::{Draft, DraftError};
 use crate::domain::list::Countdowns;
-use crate::domain::window::{Mode, Preferences};
+use crate::domain::window::{Mode, Preferences, SnoozeMinutes};
 use crate::storage::{LoadWarning, Storage};
 
 pub struct AppState {
@@ -114,6 +114,37 @@ impl AppState {
         self.pending_delete = None;
     }
 
+    pub fn pause(&mut self, id: u64, now: Now) {
+        if self.countdowns.pause(id, now) {
+            self.save();
+        }
+    }
+
+    pub fn resume(&mut self, id: u64, now: Now) {
+        if self.countdowns.resume(id, now) {
+            self.save();
+        }
+    }
+
+    pub fn restart(&mut self, id: u64, now: Now) {
+        if self.countdowns.restart(id, now) {
+            self.save();
+        }
+    }
+
+    /// Kept in memory; written with the next change, such as snoozing.
+    pub fn set_snooze_minutes(&mut self, minutes: SnoozeMinutes) {
+        self.window.snooze = minutes;
+    }
+
+    /// Snoozes every pending alarm.
+    pub fn snooze_alarm(&mut self, now: Now) {
+        let delay = self.window.snooze.duration();
+        if self.countdowns.snooze_ringing(now, delay) {
+            self.save();
+        }
+    }
+
     /// Returns `true` when something has just expired and needs attention.
     pub fn tick(&mut self, now: Now) -> bool {
         let expired = !self.countdowns.poll_expired(now).is_empty();
@@ -167,7 +198,7 @@ mod tests {
 
     use super::*;
     use crate::domain::countdown::Countdown;
-    use crate::domain::window::{Mode, Position};
+    use crate::domain::window::{Mode, Position, SnoozeMinutes};
     use crate::storage::tests::TempDir;
 
     fn start() -> Now {
@@ -343,5 +374,33 @@ mod tests {
             state_in(&dir).window().widget,
             Some(Position::new([10.0, 20.0], 1.0))
         );
+    }
+
+    #[test]
+    fn pause_resume_restart_and_snooze_save() {
+        let dir = TempDir::new("pause-snooze");
+        let mut state = state_in(&dir);
+        create(&mut state, "Pasta");
+        let saved = |dir: &TempDir| fs::read_to_string(dir.file()).unwrap();
+
+        state.pause(1, start());
+        assert!(saved(&dir).contains("\"paused\""));
+        state.resume(1, start());
+        assert!(saved(&dir).contains("\"running\""));
+
+        let expired = Now {
+            mono: Instant::now() + Duration::from_secs(120),
+            utc: start().utc + Duration::from_secs(120),
+        };
+        state.tick(expired);
+        state.set_snooze_minutes(SnoozeMinutes::new(10));
+        state.snooze_alarm(expired);
+        assert!(state.countdowns().ringing().is_empty());
+        assert!(saved(&dir).contains("\"snoozed_until\""));
+        assert_eq!(state_in(&dir).window().snooze.get(), 10);
+
+        state.restart(1, start());
+        assert!(!saved(&dir).contains("\"snoozed_until\""));
+        assert!(saved(&dir).contains("\"running\""));
     }
 }

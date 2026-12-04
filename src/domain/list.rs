@@ -41,6 +41,10 @@ impl Countdowns {
         self.items.iter().find(|item| item.id() == id)
     }
 
+    fn get_mut(&mut self, id: u64) -> Option<&mut Countdown> {
+        self.items.iter_mut().find(|item| item.id() == id)
+    }
+
     pub fn add(&mut self, spec: Spec, now: Now) -> u64 {
         self.last_id = self.last_id.saturating_add(1);
         self.items.push(build(self.last_id, spec, now));
@@ -49,7 +53,7 @@ impl Countdowns {
 
     /// Applies `spec`, starting the countdown again only if its duration or date changes.
     pub fn edit(&mut self, id: u64, spec: Spec, now: Now) -> bool {
-        let Some(item) = self.items.iter_mut().find(|item| item.id() == id) else {
+        let Some(item) = self.get_mut(id) else {
             return false;
         };
         match (item.kind(), spec) {
@@ -64,6 +68,18 @@ impl Countdowns {
             (_, spec) => *item = build(id, spec, now),
         }
         true
+    }
+
+    pub fn pause(&mut self, id: u64, now: Now) -> bool {
+        self.get_mut(id).is_some_and(|item| item.pause(now))
+    }
+
+    pub fn resume(&mut self, id: u64, now: Now) -> bool {
+        self.get_mut(id).is_some_and(|item| item.resume(now))
+    }
+
+    pub fn restart(&mut self, id: u64, now: Now) -> bool {
+        self.get_mut(id).is_some_and(|item| item.restart(now))
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
@@ -102,8 +118,19 @@ impl Countdowns {
             .fold(false, |any, item| item.dismiss() | any)
     }
 
+    /// Snoozes every pending alarm. Returns `false` if there was none.
+    pub fn snooze_ringing(&mut self, now: Now, delay: Duration) -> bool {
+        self.items
+            .iter_mut()
+            .fold(false, |any, item| item.snooze(now, delay) | any)
+    }
+
     pub fn next_deadlines(&self) -> Deadlines {
-        let pending = || self.items.iter().filter(|item| !item.is_finished());
+        let pending = || {
+            self.items
+                .iter()
+                .filter(|item| !item.is_finished() && !item.is_paused())
+        };
 
         Deadlines {
             mono: pending()
@@ -115,6 +142,7 @@ impl Countdowns {
             utc: pending()
                 .filter(|item| item.kind() == Kind::Date)
                 .map(Countdown::target_utc)
+                .chain(self.items.iter().filter_map(Countdown::snoozed_until))
                 .min(),
         }
     }
@@ -299,5 +327,77 @@ mod tests {
 
         list.edit(id, timer("Rice", 20), later(start, 12));
         assert!(list.ringing().is_empty());
+    }
+
+    #[test]
+    fn paused_has_no_deadline_and_never_expires() {
+        let start = start();
+        let mut list = Countdowns::default();
+        let id = list.add(timer("Pasta", 60), start);
+
+        assert!(list.pause(id, later(start, 10)));
+
+        assert_eq!(list.next_deadlines(), Deadlines::default());
+        assert!(list.poll_expired(later(start, 3_600)).is_empty());
+
+        assert!(list.resume(id, later(start, 3_600)));
+        assert_eq!(list.next_deadlines().mono, Some(later(start, 3_650).mono));
+        assert!(list.restart(id, later(start, 3_600)));
+        assert!(!list.pause(99, start), "unknown id");
+    }
+
+    #[test]
+    fn rename_keeps_pause() {
+        let start = start();
+        let mut list = Countdowns::default();
+        let id = list.add(timer("Pasta", 60), start);
+        list.pause(id, later(start, 10));
+
+        list.edit(id, timer("Rice", 60), later(start, 30));
+
+        let countdown = list.get(id).unwrap();
+        assert!(countdown.is_paused());
+        assert_eq!(
+            countdown.remaining(later(start, 30)),
+            Duration::from_secs(50)
+        );
+    }
+
+    #[test]
+    fn snooze_is_next_deadline() {
+        let start = start();
+        let mut list = Countdowns::default();
+        list.add(timer("a", 10), start);
+        list.add(timer("b", 20), start);
+        list.poll_expired(later(start, 30));
+
+        assert!(list.snooze_ringing(later(start, 30), Duration::from_secs(60)));
+
+        assert!(list.ringing().is_empty());
+        assert_eq!(list.next_deadlines().utc, Some(later(start, 90).utc));
+        assert_eq!(list.poll_expired(later(start, 90)), [1, 2]);
+        assert_eq!(list.ringing().len(), 2);
+        list.dismiss_ringing();
+        assert!(!list.snooze_ringing(later(start, 91), Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn restart_and_edit_clear_snooze() {
+        let start = start();
+        let mut list = Countdowns::default();
+        let id = list.add(timer("Pasta", 10), start);
+        list.poll_expired(later(start, 10));
+        list.snooze_ringing(later(start, 10), Duration::from_secs(60));
+
+        list.edit(id, timer("Rice", 10), later(start, 11));
+        assert!(list.get(id).unwrap().snoozed_until().is_some(), "renamed");
+
+        list.restart(id, later(start, 12));
+        assert_eq!(list.get(id).unwrap().snoozed_until(), None);
+
+        list.poll_expired(later(start, 22));
+        list.snooze_ringing(later(start, 22), Duration::from_secs(60));
+        list.edit(id, timer("Rice", 20), later(start, 23));
+        assert_eq!(list.get(id).unwrap().snoozed_until(), None);
     }
 }
