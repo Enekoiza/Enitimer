@@ -27,6 +27,8 @@ pub struct RunKey {
     key: String,
     /// Where Task Manager records that the user turned the entry off.
     approved: String,
+    /// This copy, as Windows reports it.
+    exe: PathBuf,
     command: String,
 }
 
@@ -46,6 +48,7 @@ impl RunKey {
         Self {
             key: key.to_owned(),
             approved: approved.to_owned(),
+            exe: exe.to_path_buf(),
             command: format!("\"{}\" {FLAG}", exe.display()),
         }
     }
@@ -63,6 +66,12 @@ impl RunKey {
         }
     }
 
+    /// Whether `stored` starts this copy. Windows paths ignore case, so the
+    /// same copy reached through a differently-cased path still counts.
+    fn starts_this_copy(&self, stored: &str) -> bool {
+        registered_exe(stored).is_some_and(|exe| same_path(exe, &self.exe))
+    }
+
     /// Turned off in Task Manager. The format is undocumented: an odd first
     /// byte means off; anything absent or unexpected counts as on.
     fn disabled_by_windows(&self) -> bool {
@@ -74,7 +83,8 @@ impl RunKey {
 
 impl Autostart for RunKey {
     fn is_enabled(&self) -> bool {
-        registry::get_string(&self.key, VALUE).is_some() && !self.disabled_by_windows()
+        registry::get_string(&self.key, VALUE).is_some_and(|stored| self.starts_this_copy(&stored))
+            && !self.disabled_by_windows()
     }
 
     fn set(&mut self, enabled: bool) -> io::Result<()> {
@@ -92,6 +102,11 @@ fn registered_exe(stored: &str) -> Option<&Path> {
     let (exe, rest) = stored.strip_prefix('"')?.split_once('"')?;
     let exe = Path::new(exe);
     (rest == format!(" {FLAG}") && exe.is_absolute()).then_some(exe)
+}
+
+/// Compared the way Windows names files: ignoring case.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// Known to be missing. Unknown counts as present, so an unreachable drive, a
@@ -350,5 +365,35 @@ mod tests {
         assert!(!key.run_key(EXE).is_enabled());
         let switch = registry::get_binary(&key.approved(), "EniTimer");
         assert_eq!(switch.and_then(|bytes| bytes.first().copied()), Some(3));
+    }
+
+    #[test]
+    fn entry_for_another_copy_reads_as_off() {
+        let key = TestKey::new("another-copy");
+        key.run_key(r"C:\old\enitimer.exe").set(true).unwrap();
+
+        assert!(!key.run_key(EXE).is_enabled());
+
+        let mut autostart = key.run_key(EXE);
+        autostart.set(true).unwrap();
+        assert!(autostart.is_enabled());
+        assert_eq!(key.stored().as_deref(), Some(COMMAND));
+    }
+
+    #[test]
+    fn same_copy_in_other_case_reads_as_on() {
+        let key = TestKey::new("other-case");
+        key.run_key(EXE).set(true).unwrap();
+
+        assert!(key.run_key(r"c:\MIS APPS\EniTimer.EXE").is_enabled());
+    }
+
+    #[test]
+    fn foreign_format_reads_as_off() {
+        let key = TestKey::new("foreign-format");
+        let value = r"C:\Mis apps\enitimer.exe --autostart";
+        registry::set_string(&key.0, "EniTimer", value).unwrap();
+
+        assert!(!key.run_key(EXE).is_enabled());
     }
 }

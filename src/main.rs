@@ -14,7 +14,7 @@ use eframe::icon_data::from_png_bytes;
 const APP_NAME: &str = "EniTimer";
 
 fn main() -> eframe::Result {
-    let autostarted = std::env::args().any(|argument| argument == platform::AUTOSTART_FLAG);
+    let autostarted = std::env::args_os().any(|argument| argument == platform::AUTOSTART_FLAG);
 
     // A second copy would save over the first one's countdowns.
     let Some(_instance) = platform::SingleInstance::claim() else {
