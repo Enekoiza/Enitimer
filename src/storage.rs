@@ -6,11 +6,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jiff::Timestamp;
+use jiff::civil::DateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::countdown::{Countdown, Kind, Now};
 use crate::domain::list::Countdowns;
-use crate::domain::window::{Mode, NormalPlacement, Position, Preferences, SnoozeMinutes};
+use crate::domain::repeat::Repeat;
+use crate::domain::window::{
+    AlarmSound, Mode, NormalPlacement, Position, Preferences, SnoozeMinutes,
+};
 
 const VERSION: u32 = 1;
 
@@ -39,6 +43,8 @@ struct WindowRecord {
     widget_pixels_per_point: Option<f32>,
     /// Missing in v0.2 files.
     snooze_minutes: Option<u32>,
+    /// Missing in v1.0 files.
+    alarm_sound: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,6 +64,20 @@ struct Record {
     /// Only while snoozed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snoozed_until: Option<Timestamp>,
+    /// Missing if it does not repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat: Option<RecordRepeat>,
+    /// The local time a repeating date is counted from, once it has moved on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat_from: Option<DateTime>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RecordRepeat {
+    Restart,
+    Daily,
+    Weekly,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,6 +242,15 @@ fn countdown(record: Record, now: Now) -> Result<Countdown, LoadWarning> {
     } else if let Some(until) = record.snoozed_until {
         countdown.restore_snooze(until, now);
     }
+    countdown.set_repeat(match record.repeat {
+        None => Repeat::Never,
+        Some(RecordRepeat::Restart) => Repeat::Restart,
+        Some(RecordRepeat::Daily) => Repeat::Daily,
+        Some(RecordRepeat::Weekly) => Repeat::Weekly,
+    });
+    if let Some(anchor) = record.repeat_from {
+        countdown.restore_anchor(anchor);
+    }
     Ok(countdown)
 }
 
@@ -247,6 +276,9 @@ fn preferences(record: WindowRecord) -> Preferences {
         snooze: record
             .snooze_minutes
             .map_or_else(SnoozeMinutes::default, SnoozeMinutes::new),
+        sound: record
+            .alarm_sound
+            .map_or_else(AlarmSound::default, AlarmSound::new),
     }
 }
 
@@ -266,6 +298,7 @@ fn window_record(window: &Preferences) -> WindowRecord {
         position_pixels_per_point: position.and_then(|position| position.pixels_per_point),
         widget_pixels_per_point: widget.and_then(|position| position.pixels_per_point),
         snooze_minutes: Some(window.snooze.get()),
+        alarm_sound: Some(window.sound.get().into()),
     }
 }
 
@@ -294,6 +327,13 @@ fn record(countdown: &Countdown) -> Record {
             left.as_secs() + u64::from(left.subsec_nanos() > 0)
         }),
         snoozed_until: countdown.snoozed_until(),
+        repeat: match countdown.repeat() {
+            Repeat::Never => None,
+            Repeat::Restart => Some(RecordRepeat::Restart),
+            Repeat::Daily => Some(RecordRepeat::Daily),
+            Repeat::Weekly => Some(RecordRepeat::Weekly),
+        },
+        repeat_from: countdown.anchor(),
     }
 }
 
@@ -304,7 +344,7 @@ pub mod tests {
     use super::*;
     use crate::domain::countdown::Countdown;
     use crate::domain::list::Spec;
-    use crate::domain::window::{Mode, NormalPlacement, Position, SnoozeMinutes};
+    use crate::domain::window::{AlarmSound, Mode, NormalPlacement, Position, SnoozeMinutes};
 
     /// A directory of its own for each test, removed on drop.
     pub struct TempDir(PathBuf);
@@ -355,6 +395,7 @@ pub mod tests {
         let mut list = Countdowns::default();
         list.add(
             Spec::Timer {
+                repeat: Repeat::Never,
                 name: "Pasta".into(),
                 duration: Duration::from_secs(600),
             },
@@ -362,8 +403,10 @@ pub mod tests {
         );
         list.add(
             Spec::Date {
+                repeat: Repeat::Never,
                 name: "Viaje".into(),
                 target: now.utc + Duration::from_secs(86_400),
+                written: None,
             },
             now,
         );
@@ -512,7 +555,7 @@ pub mod tests {
         let mut loaded = storage.load(later(start, 701)).countdowns;
         assert_eq!(loaded.ringing().len(), 1, "not stopped yet");
 
-        loaded.dismiss_ringing();
+        loaded.dismiss_ringing(start, &jiff::tz::TimeZone::UTC);
         storage.save(&loaded, &Preferences::default()).unwrap();
 
         assert!(
@@ -566,6 +609,7 @@ pub mod tests {
             },
             widget: Some(Position::new([1500.0, 40.0], 2.0)),
             snooze: SnoozeMinutes::default(),
+            sound: AlarmSound::default(),
         };
 
         storage.save(&sample(start()), &prefs).unwrap();
@@ -767,5 +811,139 @@ pub mod tests {
         let timer = loaded.countdowns.get(1).unwrap();
         assert!(timer.is_paused());
         assert_eq!(timer.remaining(start), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn sound_choice_round_trips() {
+        let dir = TempDir::new("sound-choice");
+        let storage = Storage::new(dir.file());
+        let window = Preferences {
+            sound: AlarmSound::new(6),
+            ..Preferences::default()
+        };
+
+        storage.save(&Countdowns::default(), &window).unwrap();
+
+        assert_eq!(storage.load(start()).window.sound, AlarmSound::new(6));
+    }
+
+    #[test]
+    fn v1_0_file_gets_default_sound() {
+        let dir = TempDir::new("sound-default");
+        let json = r#"{"version":1,"countdowns":[],"window":{"snooze_minutes":5}}"#;
+        fs::write(dir.file(), json).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        assert_eq!(loaded.window.sound, AlarmSound::default());
+    }
+
+    #[test]
+    fn repeat_round_trips() {
+        let dir = TempDir::new("repeat");
+        let storage = Storage::new(dir.file());
+        let now = start();
+        let zone = jiff::tz::TimeZone::UTC;
+        let mut list = Countdowns::default();
+        list.add(
+            Spec::Timer {
+                name: "Pomodoro".into(),
+                duration: Duration::from_secs(60),
+                repeat: Repeat::Restart,
+            },
+            now,
+        );
+        list.add(
+            Spec::Date {
+                name: "Basura".into(),
+                target: now.utc + Duration::from_secs(60),
+                written: None,
+                repeat: Repeat::Weekly,
+            },
+            now,
+        );
+        // Moves the date on, which sets what it is counted from.
+        list.poll_expired(later(now, 60));
+        list.dismiss_ringing(later(now, 60), &zone);
+
+        storage.save(&list, &Preferences::default()).unwrap();
+        let loaded = storage.load(later(now, 61)).countdowns;
+
+        assert_eq!(loaded.get(1).unwrap().repeat(), Repeat::Restart);
+        let date = loaded.get(2).unwrap();
+        assert_eq!(date.repeat(), Repeat::Weekly);
+        assert_eq!(date.anchor(), list.get(2).unwrap().anchor());
+        assert!(date.anchor().is_some());
+    }
+
+    #[test]
+    fn v1_0_record_does_not_repeat() {
+        let dir = TempDir::new("no-repeat");
+        let json = r#"{"version":1,"countdowns":[{"id":1,"name":"Viaje","kind":"date",
+            "state":"running","target_utc":"2027-01-01T00:00:00Z","fired":false}]}"#;
+        fs::write(dir.file(), json).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        let countdown = loaded.countdowns.get(1).unwrap();
+        assert_eq!(countdown.repeat(), Repeat::Never);
+        assert_eq!(countdown.anchor(), None);
+    }
+
+    #[test]
+    fn pending_repeating_alarm_rings_once_after_reopen() {
+        let dir = TempDir::new("repeat-pending");
+        let storage = Storage::new(dir.file());
+        let now = start();
+        let mut list = Countdowns::default();
+        list.add(
+            Spec::Date {
+                name: "Basura".into(),
+                target: now.utc + Duration::from_secs(60),
+                written: None,
+                repeat: Repeat::Daily,
+            },
+            now,
+        );
+        storage.save(&list, &Preferences::default()).unwrap();
+
+        // Opened three days later, with several rounds missed.
+        let reopened = later(now, 3 * 86_400 + 120);
+        let mut loaded = storage.load(reopened).countdowns;
+        assert_eq!(loaded.ringing().len(), 1);
+
+        loaded.dismiss_ringing(reopened, &jiff::tz::TimeZone::UTC);
+
+        assert!(loaded.ringing().is_empty());
+        assert_eq!(
+            loaded.get(1).unwrap().target_utc(),
+            now.utc + Duration::from_secs(4 * 86_400 + 60)
+        );
+    }
+
+    #[test]
+    fn skipped_time_anchor_round_trips() {
+        let dir = TempDir::new("skipped-anchor");
+        let storage = Storage::new(dir.file());
+        let now = start();
+        // 02:30 does not exist in Madrid on 29 March 2026.
+        let written = jiff::civil::date(2026, 3, 29).at(2, 30, 0, 0);
+        let mut list = Countdowns::default();
+        list.add(
+            Spec::Date {
+                name: "Basura".into(),
+                target: "2026-03-29T01:30:00Z".parse().unwrap(),
+                written: Some(written),
+                repeat: Repeat::Daily,
+            },
+            now,
+        );
+
+        storage.save(&list, &Preferences::default()).unwrap();
+        let loaded = storage.load(now).countdowns;
+
+        assert_eq!(loaded.get(1).unwrap().anchor(), Some(written));
     }
 }

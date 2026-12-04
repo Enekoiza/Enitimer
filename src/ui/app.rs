@@ -5,13 +5,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, DragValue, Id, Key, Layout, Modal, Pos2, Rect, RichText, ScrollArea,
-    TextEdit, UserAttentionType, ViewportCommand,
+    self, Align, Button, ComboBox, DragValue, Id, Key, Layout, Modal, Pos2, Rect, RichText,
+    ScrollArea, TextEdit, UserAttentionType, ViewportCommand,
 };
 use jiff::tz::TimeZone;
 
 use crate::alarm::{Alarm, Notices};
 use crate::domain::countdown::{Countdown, Kind, Now};
+use crate::domain::repeat::Repeat;
 use crate::domain::window::{Mode, SnoozeMinutes};
 use crate::platform::{self, ShellEvent, Tray};
 use crate::scheduler::Scheduler;
@@ -20,6 +21,7 @@ use crate::ui::alert::{self, AlertAction};
 use crate::ui::editor::Editor;
 use crate::ui::mode::{self, Settle, View};
 use crate::ui::remaining_text;
+use crate::ui::settings::{Settings, SettingsAction};
 use crate::ui::state::AppState;
 use crate::ui::widget::{self, WidgetAction};
 
@@ -44,6 +46,7 @@ pub struct App {
     is_locked: Box<dyn Fn() -> bool>,
     zone: TimeZone,
     editor: Option<Editor>,
+    settings: Settings,
     /// `None` until the first frame.
     view: Option<View>,
     /// Placements reported before this belong to the previous view.
@@ -61,11 +64,15 @@ pub struct App {
     hidden: bool,
     /// The window was only shown for an alarm.
     hide_after_alarm: bool,
+    /// Windows started the app, so it should keep out of the way.
+    autostarted: bool,
+    /// eframe shows the window after the first frame, so it is hidden later.
+    hide_on_next_frame: bool,
     quitting: bool,
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context) -> Self {
+    pub fn new(ctx: &egui::Context, autostarted: bool) -> Self {
         ctx.set_theme(egui::Theme::Dark);
 
         let (sender, events) = mpsc::channel();
@@ -89,6 +96,11 @@ impl App {
             TimeZone::system(),
         );
         app.events = events;
+        app.settings = Settings::new(
+            platform::RunKey::current()
+                .map(|run_key| Box::new(run_key) as Box<dyn platform::Autostart>),
+        );
+        app.autostarted = autostarted;
         app.has_tray = tray.is_some();
         app.tray = tray;
         app
@@ -110,6 +122,7 @@ impl App {
             is_locked,
             zone,
             editor: None,
+            settings: Settings::default(),
             view: None,
             observe_from: None,
             settle: Settle::default(),
@@ -119,6 +132,8 @@ impl App {
             tray: None,
             hidden: false,
             hide_after_alarm: false,
+            autostarted: false,
+            hide_on_next_frame: false,
             quitting: false,
         }
     }
@@ -149,13 +164,17 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    /// Requests from outside the window, including the one to close it.
-    fn handle_requests(&mut self, ctx: &egui::Context, ringing: bool) {
+    /// Requests from outside the window, including the one to close it. Returns
+    /// whether the user asked to see the window.
+    fn handle_requests(&mut self, ctx: &egui::Context, ringing: bool) -> bool {
+        let mut opened = false;
         while let Ok(event) = self.events.try_recv() {
             match event {
                 ShellEvent::Open => {
+                    opened = true;
                     self.show_window(ctx);
                     self.hide_after_alarm = false;
+                    self.hide_on_next_frame = false;
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -171,17 +190,28 @@ impl App {
                 self.hide_window(ctx);
             }
         }
+        opened
     }
 
     /// Everything that does not draw. Returns when it needs to run again.
     fn update(&mut self, ctx: &egui::Context, now: Now) -> Option<Duration> {
-        if self.view.is_none() {
+        let first_frame = self.view.is_none();
+        if first_frame {
             self.discard_offscreen(ctx.pixels_per_point());
+        }
+        let hide_now = std::mem::take(&mut self.hide_on_next_frame);
+        // The widget is small enough to be left on screen.
+        if first_frame
+            && self.autostarted
+            && self.has_tray
+            && self.state.window().mode == Mode::Normal
+        {
+            self.hide_on_next_frame = true;
         }
 
         let expired = self.state.tick(now);
         let ringing = !self.state.countdowns().ringing().is_empty();
-        self.handle_requests(ctx, ringing);
+        let opened = self.handle_requests(ctx, ringing);
         if ringing && self.hidden {
             self.show_window(ctx);
             self.hide_after_alarm = true;
@@ -193,7 +223,8 @@ impl App {
         }
 
         let locked = ringing && (self.is_locked)();
-        self.alarm.update(ringing, locked);
+        self.alarm
+            .update(ringing, locked, self.state.window().sound);
         let pending: Vec<(u64, &str)> = self
             .state
             .countdowns()
@@ -202,6 +233,14 @@ impl App {
             .map(|countdown| (countdown.id(), countdown.name()))
             .collect();
         self.notices.update(&pending, locked);
+        // Opening the window by hand outranks hiding it after sign-in.
+        if hide_now && !opened {
+            if ringing {
+                self.hide_after_alarm = true;
+            } else {
+                self.hide_window(ctx);
+            }
+        }
         if !ringing && std::mem::take(&mut self.hide_after_alarm) {
             self.hide_window(ctx);
         }
@@ -213,6 +252,7 @@ impl App {
         ringing
             .then_some(ALARM_POLL)
             .into_iter()
+            .chain(self.hide_on_next_frame.then_some(Duration::ZERO))
             .chain(self.settle.wait(now.mono))
             .min()
     }
@@ -303,7 +343,7 @@ impl App {
 
     fn on_alert(&mut self, action: AlertAction, minutes: u32, now: Now) {
         match action {
-            AlertAction::Stop => self.state.stop_alarm(),
+            AlertAction::Stop => self.state.stop_alarm(now, &self.zone),
             AlertAction::Snooze => {
                 self.state.set_snooze_minutes(SnoozeMinutes::new(minutes));
                 self.state.snooze_alarm(now);
@@ -335,6 +375,9 @@ impl App {
                     self.pin();
                     ui.ctx().request_repaint();
                 }
+                if ui.add(Button::new("Ajustes")).clicked() {
+                    self.settings.open();
+                }
             });
             if let Some(message) = self.state.message() {
                 ui.colored_label(ui.visuals().warn_fg_color, message);
@@ -345,6 +388,19 @@ impl App {
 
         self.form(&ctx);
         self.delete_confirmation(&ctx);
+        if let Some(action) = self.settings.show(&ctx, self.state.window().sound) {
+            self.on_settings(action);
+            ctx.request_repaint();
+        }
+    }
+
+    fn on_settings(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::Autostart(enabled) => self.settings.set_autostart(enabled),
+            SettingsAction::Sound(sound) => self.state.set_sound(sound),
+            SettingsAction::Preview => self.alarm.preview(self.state.window().sound),
+            SettingsAction::Close => self.settings.close(),
+        }
     }
 
     fn widget(&mut self, ui: &mut egui::Ui, now: Now) {
@@ -438,6 +494,18 @@ impl App {
                     ui.label(":");
                     ui.add(DragValue::new(&mut editor.minute).range(0..=59));
                 });
+                ui.label("Repetición");
+                ComboBox::from_id_salt("repeat")
+                    .selected_text(repeat_choice(editor.date_repeat))
+                    .show_ui(ui, |ui| {
+                        for repeat in [Repeat::Never, Repeat::Daily, Repeat::Weekly] {
+                            ui.selectable_value(
+                                &mut editor.date_repeat,
+                                repeat,
+                                repeat_choice(repeat),
+                            );
+                        }
+                    });
             } else {
                 ui.label("Duración");
                 ui.horizontal(|ui| {
@@ -457,6 +525,7 @@ impl App {
                             .suffix(" s"),
                     );
                 });
+                ui.checkbox(&mut editor.timer_repeats, "Repetir al detener");
             }
 
             if let Some(error) = editor.error {
@@ -576,6 +645,9 @@ fn row(ui: &mut egui::Ui, countdown: &Countdown, now: Now, action: &mut Option<A
         if matches!(countdown.kind(), Kind::Timer { .. }) {
             timer_controls(ui, countdown, action);
         }
+        if let Some(note) = repeat_note(countdown.repeat()) {
+            ui.weak(note);
+        }
     });
 }
 
@@ -595,6 +667,25 @@ fn timer_controls(ui: &mut egui::Ui, countdown: &Countdown, action: &mut Option<
             ui.weak("En pausa");
         }
     });
+}
+
+/// The option offered for a date.
+fn repeat_choice(repeat: Repeat) -> &'static str {
+    match repeat {
+        Repeat::Daily => "Cada día",
+        Repeat::Weekly => "Cada semana",
+        Repeat::Never | Repeat::Restart => "No se repite",
+    }
+}
+
+/// What the list says under a repeating countdown.
+fn repeat_note(repeat: Repeat) -> Option<&'static str> {
+    match repeat {
+        Repeat::Never => None,
+        Repeat::Restart => Some("Se repite al detener"),
+        Repeat::Daily => Some("Se repite cada día"),
+        Repeat::Weekly => Some("Se repite cada semana"),
+    }
 }
 
 fn bring_to_front(ctx: &egui::Context) {
@@ -627,17 +718,60 @@ mod tests {
     use super::*;
     use crate::alarm::{Notifier, Sound};
     use crate::domain::draft::Draft;
+    use crate::domain::window::AlarmSound;
+    use crate::platform::Autostart;
 
     struct Recorder(Rc<RefCell<Vec<&'static str>>>);
 
     impl Sound for Recorder {
-        fn start(&mut self) {
+        fn start(&mut self, _sound: AlarmSound) {
             self.0.borrow_mut().push("start");
         }
 
         fn stop(&mut self) {
             self.0.borrow_mut().push("stop");
         }
+
+        fn preview(&mut self, sound: AlarmSound) {
+            self.0.borrow_mut().push(match sound.get() {
+                3 => "preview 3",
+                _ => "preview other",
+            });
+        }
+    }
+
+    /// Records what is asked of it; `broken` refuses every change.
+    struct FakeAutostart {
+        asked: Rc<RefCell<Vec<bool>>>,
+        enabled: bool,
+        broken: bool,
+    }
+
+    impl Autostart for FakeAutostart {
+        fn is_enabled(&self) -> bool {
+            self.enabled
+        }
+
+        fn set(&mut self, enabled: bool) -> std::io::Result<()> {
+            self.asked.borrow_mut().push(enabled);
+            if self.broken {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            self.enabled = enabled;
+            Ok(())
+        }
+    }
+
+    fn app_with_autostart(broken: bool) -> (App, Rc<RefCell<Vec<bool>>>) {
+        let asked = Rc::default();
+        let mut app = app();
+        app.settings = Settings::new(Some(Box::new(FakeAutostart {
+            asked: Rc::clone(&asked),
+            enabled: false,
+            broken,
+        })));
+        app.settings.open();
+        (app, asked)
     }
 
     struct Toasts(Rc<RefCell<Vec<String>>>);
@@ -679,6 +813,7 @@ mod tests {
 
     fn add_minute_timer(app: &mut App, now: Now) {
         let draft = Draft::Timer {
+            repeat: Repeat::Never,
             name: "Pasta".into(),
             hours: 0,
             minutes: 1,
@@ -752,6 +887,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = app();
         let draft = Draft::Timer {
+            repeat: Repeat::Never,
             name: "Pasta".into(),
             hours: 0,
             minutes: 1,
@@ -801,7 +937,7 @@ mod tests {
         assert_eq!(app.view, Some(View::Alert));
         assert_eq!(*fakes.sound.borrow(), ["start"]);
 
-        app.state.stop_alarm();
+        app.state.stop_alarm(later(now, 60), &app.zone);
         update(&ctx, &mut app, later(now, 61));
 
         assert_eq!(app.view, Some(View::Widget));
@@ -1060,5 +1196,181 @@ mod tests {
 
         assert_eq!(sent.last(), Some(&HIDE), "after reshaping the window");
         assert!(app.hidden);
+    }
+
+    /// An app that Windows started, before its first frame.
+    fn autostarted(has_tray: bool) -> App {
+        let mut app = app();
+        app.has_tray = has_tray;
+        app.autostarted = true;
+        app
+    }
+
+    #[test]
+    fn autostart_hides_after_first_frame() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut app = autostarted(true);
+
+        // eframe shows the window after the first frame, whatever it asks for.
+        let first = commands(&ctx, &mut app, now, RawInput::default());
+        let second = commands(&ctx, &mut app, now, RawInput::default());
+
+        assert!(!first.contains(&HIDE));
+        assert!(second.contains(&HIDE));
+        assert!(app.hidden);
+    }
+
+    #[test]
+    fn autostart_in_widget_mode_stays_visible() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut app = autostarted(true);
+        app.pin();
+
+        update(&ctx, &mut app, now);
+        update(&ctx, &mut app, now);
+
+        assert!(!app.hidden);
+        assert_eq!(app.view, Some(View::Widget));
+    }
+
+    #[test]
+    fn autostart_with_ringing_alarm_shows_alert_then_hides() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut app = autostarted(true);
+        add_minute_timer(&mut app, now);
+
+        update(&ctx, &mut app, later(now, 60));
+        update(&ctx, &mut app, later(now, 60));
+        assert_eq!(app.view, Some(View::Alert));
+        assert!(!app.hidden);
+
+        app.on_alert(AlertAction::Stop, 5, later(now, 60));
+        update(&ctx, &mut app, later(now, 61));
+
+        assert!(app.hidden);
+    }
+
+    #[test]
+    fn opening_right_after_autostart_keeps_the_window() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut app = autostarted(true);
+        let (tray, events) = mpsc::channel();
+        app.events = events;
+        update(&ctx, &mut app, now);
+        tray.send(ShellEvent::Open).unwrap();
+
+        let sent = commands(&ctx, &mut app, now, RawInput::default());
+
+        assert!(sent.contains(&SHOW));
+        assert!(!sent.contains(&HIDE));
+        assert!(!app.hidden);
+    }
+
+    #[test]
+    fn opening_right_after_autostart_keeps_the_window_after_the_alarm() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut app = autostarted(true);
+        let (tray, events) = mpsc::channel();
+        app.events = events;
+        add_minute_timer(&mut app, now);
+        update(&ctx, &mut app, now);
+        tray.send(ShellEvent::Open).unwrap();
+        update(&ctx, &mut app, later(now, 60));
+        assert_eq!(app.view, Some(View::Alert));
+
+        app.on_alert(AlertAction::Stop, 5, later(now, 60));
+        let sent = commands(&ctx, &mut app, later(now, 61), RawInput::default());
+
+        assert!(!sent.contains(&HIDE));
+        assert!(!app.hidden);
+    }
+
+    #[test]
+    fn autostart_without_tray_stays_visible() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut app = autostarted(false);
+
+        update(&ctx, &mut app, now);
+        let sent = commands(&ctx, &mut app, now, RawInput::default());
+
+        assert!(!sent.contains(&HIDE));
+        assert!(!app.hidden);
+    }
+
+    #[test]
+    fn manual_start_is_visible() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, _tray) = app_in_tray(&ctx, now);
+
+        let sent = commands(&ctx, &mut app, now, RawInput::default());
+
+        assert!(!sent.contains(&HIDE));
+        assert!(!app.hidden);
+    }
+
+    #[test]
+    fn toggling_autostart_calls_the_registry() {
+        let (mut app, asked) = app_with_autostart(false);
+
+        app.on_settings(SettingsAction::Autostart(true));
+
+        assert_eq!(*asked.borrow(), [true]);
+        let panel = app.settings.panel().unwrap();
+        assert_eq!(panel.autostart, Some(true));
+        assert!(!panel.failed);
+    }
+
+    #[test]
+    fn autostart_failure_is_reported() {
+        let (mut app, _asked) = app_with_autostart(true);
+
+        app.on_settings(SettingsAction::Autostart(true));
+
+        let panel = app.settings.panel().unwrap();
+        assert_eq!(panel.autostart, Some(false));
+        assert!(panel.failed);
+    }
+
+    #[test]
+    fn preview_plays_the_choice_once() {
+        let (mut app, fakes) = app_with_fakes();
+        app.on_settings(SettingsAction::Sound(AlarmSound::new(3)));
+
+        app.on_settings(SettingsAction::Preview);
+
+        assert_eq!(app.state.window().sound, AlarmSound::new(3));
+        assert_eq!(*fakes.sound.borrow(), ["preview 3"]);
+    }
+
+    #[test]
+    fn stopping_repeating_alarm_reschedules() {
+        let ctx = egui::Context::default();
+        let (mut app, fakes) = app_with_fakes();
+        let now = Now::read();
+        let draft = Draft::Timer {
+            name: "Pomodoro".into(),
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+            repeat: Repeat::Restart,
+        };
+        app.state.create(&draft, now, &app.zone).unwrap();
+        update(&ctx, &mut app, later(now, 60));
+
+        app.on_alert(AlertAction::Stop, 5, later(now, 60));
+        update(&ctx, &mut app, later(now, 61));
+        assert_eq!(app.view, Some(View::Normal));
+
+        update(&ctx, &mut app, later(now, 120));
+
+        assert_eq!(app.view, Some(View::Alert), "the next round rings");
+        assert_eq!(*fakes.sound.borrow(), ["start", "stop", "start"]);
     }
 }

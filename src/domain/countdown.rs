@@ -3,6 +3,10 @@
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
+use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
+
+use super::repeat::{self, Repeat};
 
 /// The current time on both clocks, passed in so that logic is testable.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +48,9 @@ pub struct Countdown {
     fired: bool,
     /// When a snoozed alarm rings again, on the system clock.
     snoozed_until: Option<Timestamp>,
+    repeat: Repeat,
+    /// The local time a repeating date is counted from, once it has moved on.
+    anchor: Option<DateTime>,
 }
 
 impl Countdown {
@@ -60,6 +67,8 @@ impl Countdown {
             finished: false,
             fired: false,
             snoozed_until: None,
+            repeat: Repeat::Never,
+            anchor: None,
         }
     }
 
@@ -73,6 +82,8 @@ impl Countdown {
             finished: false,
             fired: false,
             snoozed_until: None,
+            repeat: Repeat::Never,
+            anchor: None,
         }
     }
 
@@ -105,6 +116,8 @@ impl Countdown {
             finished: finished || left.is_zero(),
             fired: fired && finished,
             snoozed_until: None,
+            repeat: Repeat::Never,
+            anchor: None,
         }
     }
 
@@ -136,6 +149,62 @@ impl Countdown {
 
     pub fn rename(&mut self, name: String) {
         self.name = name;
+    }
+
+    pub fn repeat(&self) -> Repeat {
+        self.repeat
+    }
+
+    /// Sets the repetition of a countdown just built or restored. A repetition
+    /// that does not fit the kind means none. A new one is counted from the
+    /// current target.
+    pub fn set_repeat(&mut self, repeat: Repeat) {
+        let fits = match self.kind {
+            Kind::Timer { .. } => repeat == Repeat::Restart,
+            Kind::Date => repeat.period_days().is_some(),
+        };
+        let repeat = if fits { repeat } else { Repeat::Never };
+        if repeat != self.repeat {
+            self.repeat = repeat;
+            self.anchor = None;
+        }
+    }
+
+    /// Changes the repetition of an existing countdown. Moving between daily and
+    /// weekly keeps the local time the series is counted from, so a time moved
+    /// by a clock change does not become the new one, but on the day of the
+    /// current target, which a weekly series then keeps to.
+    pub fn change_repeat(&mut self, repeat: Repeat, zone: &TimeZone) {
+        let was_dated = self.repeat.period_days().is_some();
+        let anchor = self.anchor;
+        self.set_repeat(repeat);
+        if was_dated && self.repeat.period_days().is_some() && self.anchor.is_none() {
+            self.anchor = anchor
+                .and_then(|anchor| repeat::local_occurrence(anchor.time(), self.target_utc, zone));
+        }
+    }
+
+    pub fn anchor(&self) -> Option<DateTime> {
+        self.anchor
+    }
+
+    pub fn restore_anchor(&mut self, anchor: DateTime) {
+        self.anchor = Some(anchor);
+    }
+
+    /// Counts a repeating date from `written`, the local time typed for its
+    /// current target when a clock change skips it. `None` counts it from the target.
+    pub fn count_from(&mut self, written: Option<DateTime>) {
+        self.anchor = written.filter(|_| self.repeat.period_days().is_some());
+    }
+
+    /// The local date and time the current target was typed as: the series time
+    /// when a clock change skips it, or else the time the target is reached.
+    pub fn written_local(&self, zone: &TimeZone) -> DateTime {
+        self.anchor
+            .and_then(|anchor| repeat::local_occurrence(anchor.time(), self.target_utc, zone))
+            .filter(|&written| zone.to_timestamp(written).ok() == Some(self.target_utc))
+            .unwrap_or_else(|| zone.to_datetime(self.target_utc))
     }
 
     pub fn kind(&self) -> Kind {
@@ -173,11 +242,38 @@ impl Countdown {
         ringing
     }
 
-    /// Stops the alarm. Returns `false` if it was not ringing.
-    pub fn dismiss(&mut self) -> bool {
+    /// Stops the alarm, and starts the next round of a repeating countdown.
+    /// Returns `false` if it was not ringing.
+    pub fn dismiss(&mut self, now: Now, zone: &TimeZone) -> bool {
         let was_ringing = self.is_ringing();
-        self.fired |= was_ringing;
+        if was_ringing {
+            self.fired = true;
+            self.rearm(now, zone);
+        }
         was_ringing
+    }
+
+    /// Starts the next round of a stopped countdown, if it repeats. One whose
+    /// next round cannot be represented stays stopped.
+    pub fn rearm(&mut self, now: Now, zone: &TimeZone) {
+        if !self.fired {
+            return;
+        }
+        if self.repeat == Repeat::Restart {
+            self.restart(now);
+        } else if let Some(period) = self.repeat.period_days() {
+            let anchor = self
+                .anchor
+                .unwrap_or_else(|| zone.to_datetime(self.target_utc));
+            // Never the same occurrence again, even if the clock was set back.
+            let after = now.utc.max(self.target_utc);
+            if let Some(next) = repeat::next_occurrence(anchor, period, after, zone) {
+                self.anchor = Some(anchor);
+                self.target_utc = next;
+                self.finished = false;
+                self.fired = false;
+            }
+        }
     }
 
     pub fn remaining(&self, now: Now) -> Duration {
@@ -337,14 +433,17 @@ mod tests {
     fn dismiss_stops_ringing() {
         let start = start();
         let mut timer = Countdown::timer(1, "Pasta".into(), MINUTE, start);
-        assert!(!timer.dismiss(), "nothing to dismiss while running");
+        assert!(
+            !timer.dismiss(start, &TimeZone::UTC),
+            "nothing to dismiss while running"
+        );
         timer.poll_expired(later(start, 60, 60));
 
-        assert!(timer.dismiss());
+        assert!(timer.dismiss(start, &TimeZone::UTC));
 
         assert!(!timer.is_ringing());
         assert!(timer.is_finished());
-        assert!(!timer.dismiss());
+        assert!(!timer.dismiss(start, &TimeZone::UTC));
     }
 
     #[test]
@@ -469,10 +568,13 @@ mod tests {
         let start = start();
         let mut timer = expired_timer(start);
         timer.snooze(later(start, 60, 60), MINUTE);
-        assert!(!timer.dismiss(), "silent while snoozed");
+        assert!(
+            !timer.dismiss(start, &TimeZone::UTC),
+            "silent while snoozed"
+        );
         timer.poll_expired(later(start, 120, 120));
 
-        assert!(timer.dismiss());
+        assert!(timer.dismiss(start, &TimeZone::UTC));
 
         assert_eq!(timer.snoozed_until(), None);
         assert!(!timer.poll_expired(later(start, 600, 600)));

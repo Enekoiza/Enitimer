@@ -1,13 +1,16 @@
 //! Windows-specific integration: one running copy per user session, the alarm
 //! sound, toasts, the tray icon and the session lock.
 
+mod autostart;
 mod instance;
 mod monitor;
 mod notification;
+mod registry;
 mod session;
 mod sound;
 mod tray;
 
+pub use autostart::{Autostart, FLAG as AUTOSTART_FLAG, RunKey};
 pub use instance::{SingleInstance, WAIT_FOR_WINDOW, listen_for_show, show_running_copy};
 pub use monitor::{is_on_screen, work_area};
 pub use notification::Toasts;

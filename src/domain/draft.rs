@@ -8,6 +8,7 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 
 use super::list::Spec;
+use super::repeat::Repeat;
 
 /// What the user has typed. Dates are in local time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub enum Draft {
         hours: u32,
         minutes: u32,
         seconds: u32,
+        repeat: Repeat,
     },
     Date {
         name: String,
@@ -25,6 +27,7 @@ pub enum Draft {
         day: i8,
         hour: i8,
         minute: i8,
+        repeat: Repeat,
     },
 }
 
@@ -59,6 +62,7 @@ impl Draft {
                 hours,
                 minutes,
                 seconds,
+                repeat,
             } => {
                 let total = u64::from(hours) * 3_600 + u64::from(minutes) * 60 + u64::from(seconds);
                 if total == 0 {
@@ -67,6 +71,7 @@ impl Draft {
                 Ok(Spec::Timer {
                     name: name_or(name, "Temporizador"),
                     duration: Duration::from_secs(total),
+                    repeat,
                 })
             }
             Self::Date {
@@ -76,16 +81,22 @@ impl Draft {
                 day,
                 hour,
                 minute,
+                repeat,
             } => {
-                let target = DateTime::new(year, month, day, hour, minute, 0, 0)
-                    .and_then(|local| zone.to_timestamp(local))
+                let local = DateTime::new(year, month, day, hour, minute, 0, 0)
                     .map_err(|_| DraftError::InvalidDate)?;
+                let target = zone
+                    .to_timestamp(local)
+                    .map_err(|_| DraftError::InvalidDate)?;
+                let written = (zone.to_datetime(target) != local).then_some(local);
                 if target <= now && keep != Some(target) {
                     return Err(DraftError::PastDate);
                 }
                 Ok(Spec::Date {
                     name: name_or(name, "Cuenta atrás"),
                     target,
+                    written,
+                    repeat,
                 })
             }
         }
@@ -109,6 +120,7 @@ mod tests {
 
     fn timer(name: &str, hours: u32, minutes: u32, seconds: u32) -> Draft {
         Draft::Timer {
+            repeat: Repeat::Never,
             name: name.into(),
             hours,
             minutes,
@@ -118,6 +130,7 @@ mod tests {
 
     fn date(name: &str, year: i16, month: i8, day: i8, hour: i8) -> Draft {
         Draft::Date {
+            repeat: Repeat::Never,
             name: name.into(),
             year,
             month,
@@ -140,6 +153,7 @@ mod tests {
         assert_eq!(
             validate(&timer("Pasta", 1, 2, 3)),
             Ok(Spec::Timer {
+                repeat: Repeat::Never,
                 name: "Pasta".into(),
                 duration: Duration::from_secs(3_723),
             })
@@ -191,8 +205,37 @@ mod tests {
         assert_eq!(
             spec,
             Ok(Spec::Date {
+                repeat: Repeat::Never,
                 name: "Viaje".into(),
                 target: "2027-06-15T10:00:00Z".parse().unwrap(),
+                written: None,
+            })
+        );
+    }
+
+    #[test]
+    fn keeps_a_skipped_time_as_written() {
+        let madrid = TimeZone::get("Europe/Madrid").unwrap();
+        // 02:30 does not exist in Madrid on 29 March 2026.
+        let draft = Draft::Date {
+            name: "Basura".into(),
+            year: 2026,
+            month: 3,
+            day: 29,
+            hour: 2,
+            minute: 30,
+            repeat: Repeat::Daily,
+        };
+
+        let spec = draft.validate(now(), &madrid, None);
+
+        assert_eq!(
+            spec,
+            Ok(Spec::Date {
+                name: "Basura".into(),
+                target: "2026-03-29T01:30:00Z".parse().unwrap(),
+                written: Some(jiff::civil::date(2026, 3, 29).at(2, 30, 0, 0)),
+                repeat: Repeat::Daily,
             })
         );
     }
