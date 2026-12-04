@@ -47,9 +47,13 @@ impl RunKey {
     }
 
     /// A portable executable can be moved, which leaves the old path behind.
+    /// The entry follows it only when the registered exe is known to be gone,
+    /// so another copy that is merely run does not take it over.
     pub fn refresh(&self) {
-        let stored = registry::get_string(&self.key, VALUE);
-        if stored.is_some_and(|stored| stored != self.command) {
+        let Some(stored) = registry::get_string(&self.key, VALUE) else {
+            return;
+        };
+        if stored != self.command && registered_exe(&stored).is_some_and(is_gone) {
             // Failing leaves things as they were.
             let _ = registry::set_string(&self.key, VALUE, &self.command);
         }
@@ -79,9 +83,49 @@ impl Autostart for RunKey {
     }
 }
 
+/// The exe a stored command starts, if it is in the format this app writes.
+fn registered_exe(stored: &str) -> Option<&Path> {
+    let (exe, rest) = stored.strip_prefix('"')?.split_once('"')?;
+    let exe = Path::new(exe);
+    (rest == format!(" {FLAG}") && exe.is_absolute()).then_some(exe)
+}
+
+/// Known to be missing. Unknown counts as present, so an unreachable drive or a
+/// permission error never hands the entry over.
+fn is_gone(exe: &Path) -> bool {
+    // An unplugged drive reads as "not found", so the root has to be there.
+    let root_exists = exe
+        .ancestors()
+        .last()
+        .is_some_and(|root| matches!(root.try_exists(), Ok(true)));
+    root_exists && matches!(exe.try_exists(), Ok(false))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
     use super::*;
+
+    /// A directory of its own for each test, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(test: &str) -> Self {
+            let name = format!("EniTimerTest-{test}-{}", std::process::id());
+            let dir = Self(std::env::temp_dir().join(name));
+            let _ = fs::remove_dir_all(&dir.0);
+            fs::create_dir_all(&dir.0).unwrap();
+            dir
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     /// A key of its own for each test, removed on drop.
     struct TestKey(String);
@@ -168,6 +212,38 @@ mod tests {
         key.run_key(EXE).set(false).unwrap();
         key.run_key(EXE).refresh();
         assert_eq!(key.stored(), None, "refreshing does not enable it");
+    }
+
+    #[test]
+    fn other_copy_does_not_take_over_a_live_entry() {
+        let dir = TempDir::new("live");
+        let path = dir.0.join("enitimer.exe");
+        fs::write(&path, []).unwrap();
+        let key = TestKey::new("live");
+        key.run_key(path.to_str().unwrap()).set(true).unwrap();
+        let before = key.stored();
+
+        key.run_key(EXE).refresh();
+
+        assert_eq!(key.stored(), before);
+        assert_ne!(key.stored(), Some(COMMAND.to_owned()));
+    }
+
+    #[test]
+    fn foreign_entry_is_left_alone() {
+        let key = TestKey::new("foreign");
+        let foreign = [
+            r"C:\old\enitimer.exe --autostart",
+            r#""C:\old\enitimer.exe" --other"#,
+        ];
+
+        for value in foreign {
+            registry::set_string(&key.0, "EniTimer", value).unwrap();
+
+            key.run_key(EXE).refresh();
+
+            assert_eq!(key.stored().as_deref(), Some(value));
+        }
     }
 
     #[test]
