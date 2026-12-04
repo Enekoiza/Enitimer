@@ -498,7 +498,17 @@ impl App {
         }
     }
 
+    /// Whether the form edits a timer whose duration cannot change now.
+    fn editor_duration_locked(&self) -> bool {
+        self.editor
+            .as_ref()
+            .and_then(|editor| editor.id)
+            .and_then(|id| self.state.countdowns().get(id))
+            .is_some_and(Countdown::duration_locked)
+    }
+
     fn form(&mut self, ctx: &egui::Context) {
+        let locked = self.editor_duration_locked();
         let Some(editor) = &mut self.editor else {
             return;
         };
@@ -562,23 +572,28 @@ impl App {
                     });
             } else {
                 ui.label("Duración");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        DragValue::new(&mut editor.hours)
-                            .range(0..=999)
-                            .suffix(" h"),
-                    );
-                    ui.add(
-                        DragValue::new(&mut editor.minutes)
-                            .range(0..=59)
-                            .suffix(" min"),
-                    );
-                    ui.add(
-                        DragValue::new(&mut editor.seconds)
-                            .range(0..=59)
-                            .suffix(" s"),
-                    );
+                ui.add_enabled_ui(!locked, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            DragValue::new(&mut editor.hours)
+                                .range(0..=999)
+                                .suffix(" h"),
+                        );
+                        ui.add(
+                            DragValue::new(&mut editor.minutes)
+                                .range(0..=59)
+                                .suffix(" min"),
+                        );
+                        ui.add(
+                            DragValue::new(&mut editor.seconds)
+                                .range(0..=59)
+                                .suffix(" s"),
+                        );
+                    });
                 });
+                if locked {
+                    ui.weak("Pulsa «Parar» para poder cambiar la duración.");
+                }
                 ui.checkbox(&mut editor.timer_repeats, "Repetir al detener");
             }
 
@@ -1596,5 +1611,24 @@ mod tests {
         assert_eq!(timer_buttons(&snoozed), [Stop, Restart]);
         assert_eq!(timer_buttons(&stopped), [Start]);
         assert_eq!(timer_buttons(&finished), [Restart]);
+    }
+
+    #[test]
+    fn form_knows_when_the_duration_is_locked() {
+        let now = Now::read();
+        let mut app = app();
+        assert!(!app.editor_duration_locked(), "no form");
+
+        app.editor = Some(Editor::new(now.utc, &app.zone));
+        assert!(!app.editor_duration_locked(), "new countdown");
+
+        add_minute_timer(&mut app, now);
+        let countdown = app.state.countdowns().get(1).unwrap();
+        app.editor = Some(Editor::edit(countdown, &app.zone));
+        assert!(app.editor_duration_locked(), "running");
+
+        // The state may change while the form is open.
+        app.state.stop(1);
+        assert!(!app.editor_duration_locked(), "stopped");
     }
 }

@@ -66,11 +66,12 @@ impl Countdowns {
         self.last_id
     }
 
-    /// Applies `spec`, starting the countdown again only if its duration or date
-    /// changes. The same instant typed as another local time, which only a clock
-    /// change allows, makes a repeating date count from the time typed. A stopped
-    /// date that now repeats moves to its next occurrence; a stopped timer waits
-    /// for the user to restart it.
+    /// Applies `spec`. A timer that is still going to ring keeps its duration;
+    /// any other one given a new duration is left stopped. A date starts again
+    /// only if it changes. The same instant typed as another local time, which
+    /// only a clock change allows, makes a repeating date count from the time
+    /// typed. A dismissed date that now repeats moves to its next occurrence; a
+    /// dismissed timer waits for the user to restart it.
     pub fn edit(&mut self, id: u64, spec: Spec, now: Now, zone: &TimeZone) -> bool {
         let Some(item) = self.get_mut(id) else {
             return false;
@@ -83,8 +84,11 @@ impl Countdowns {
                     duration,
                     repeat,
                 },
-            ) if old == duration => {
+            ) => {
                 item.rename(name);
+                if duration != old {
+                    item.set_duration(duration);
+                }
                 item.set_repeat(repeat);
             }
             (
@@ -280,23 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn new_duration_restarts() {
-        let start = start();
-        let mut list = Countdowns::default();
-        let id = list.add(timer("Pasta", 60), start);
-        list.poll_expired(later(start, 60));
-
-        assert!(list.edit(id, timer("Pasta", 90), later(start, 70), &TimeZone::UTC));
-
-        let countdown = list.get(id).unwrap();
-        assert!(!countdown.is_finished());
-        assert_eq!(
-            countdown.remaining(later(start, 70)),
-            Duration::from_secs(90)
-        );
-    }
-
-    #[test]
     fn removes_by_id() {
         let start = start();
         let mut list = Countdowns::default();
@@ -378,15 +365,23 @@ mod tests {
     #[test]
     fn editing_the_target_clears_the_alarm() {
         let start = start();
+        let spec = |name: &str, seconds: u64| Spec::Date {
+            name: name.into(),
+            target: start.utc + Duration::from_secs(seconds),
+            written: None,
+            repeat: Repeat::Never,
+        };
         let mut list = Countdowns::default();
-        let id = list.add(timer("Pasta", 10), start);
+        let id = list.add(spec("Pasta", 10), start);
         list.poll_expired(later(start, 10));
 
-        list.edit(id, timer("Rice", 10), later(start, 11), &TimeZone::UTC);
+        list.edit(id, spec("Rice", 10), later(start, 11), &TimeZone::UTC);
         assert_eq!(list.ringing().len(), 1, "renaming keeps the alarm");
 
-        list.edit(id, timer("Rice", 20), later(start, 12), &TimeZone::UTC);
+        list.snooze_ringing(later(start, 11), Duration::from_secs(60));
+        list.edit(id, spec("Rice", 20), later(start, 12), &TimeZone::UTC);
         assert!(list.ringing().is_empty());
+        assert_eq!(list.get(id).unwrap().snoozed_until(), None);
     }
 
     #[test]
@@ -442,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_and_edit_clear_snooze() {
+    fn restart_clears_snooze() {
         let start = start();
         let mut list = Countdowns::default();
         let id = list.add(timer("Pasta", 10), start);
@@ -453,11 +448,6 @@ mod tests {
         assert!(list.get(id).unwrap().snoozed_until().is_some(), "renamed");
 
         list.restart(id, later(start, 12));
-        assert_eq!(list.get(id).unwrap().snoozed_until(), None);
-
-        list.poll_expired(later(start, 22));
-        list.snooze_ringing(later(start, 22), Duration::from_secs(60));
-        list.edit(id, timer("Rice", 20), later(start, 23), &TimeZone::UTC);
         assert_eq!(list.get(id).unwrap().snoozed_until(), None);
     }
 
@@ -796,5 +786,97 @@ mod tests {
         assert_eq!(list.next_deadlines(), Deadlines::default());
         assert!(list.poll_expired(later(start, 3_600)).is_empty());
         assert!(!list.stop(99), "unknown id");
+    }
+
+    /// One list for each way a timer can still be going to ring.
+    fn active_timers(start: Now) -> [(&'static str, Countdowns); 4] {
+        let build = || {
+            let mut list = Countdowns::default();
+            list.add(timer("Pasta", 60), start);
+            list
+        };
+        let running = build();
+        let mut paused = build();
+        paused.pause(1, later(start, 10));
+        let mut ringing = build();
+        ringing.poll_expired(later(start, 60));
+        let mut snoozed = build();
+        snoozed.poll_expired(later(start, 60));
+        snoozed.snooze_ringing(later(start, 60), Duration::from_secs(300));
+        [
+            ("running", running),
+            ("paused", paused),
+            ("ringing", ringing),
+            ("snoozed", snoozed),
+        ]
+    }
+
+    fn duration_of(countdown: &Countdown) -> Option<Duration> {
+        match countdown.kind() {
+            Kind::Timer { duration, .. } => Some(duration),
+            Kind::Date => None,
+        }
+    }
+
+    #[test]
+    fn active_timer_keeps_its_duration() {
+        let start = start();
+        let edited = later(start, 70);
+        for (state, mut list) in active_timers(start) {
+            let before = list.get(1).unwrap().clone();
+
+            assert!(list.edit(1, timer("Pasta", 90), edited, &TimeZone::UTC));
+
+            let after = list.get(1).unwrap();
+            assert_eq!(duration_of(after), Some(Duration::from_secs(60)), "{state}");
+            assert_eq!(after.remaining(edited), before.remaining(edited), "{state}");
+            assert_eq!(after.is_paused(), before.is_paused(), "{state}");
+            assert_eq!(after.is_ringing(), before.is_ringing(), "{state}");
+            assert_eq!(after.snoozed_until(), before.snoozed_until(), "{state}");
+        }
+    }
+
+    #[test]
+    fn locked_edit_still_renames() {
+        let start = start();
+        for (state, mut list) in active_timers(start) {
+            let spec = Spec::Timer {
+                name: "Rice".into(),
+                duration: Duration::from_secs(90),
+                repeat: Repeat::Restart,
+            };
+
+            list.edit(1, spec, later(start, 70), &TimeZone::UTC);
+
+            let countdown = list.get(1).unwrap();
+            assert_eq!(countdown.name(), "Rice", "{state}");
+            assert_eq!(countdown.repeat(), Repeat::Restart, "{state}");
+            assert_eq!(
+                duration_of(countdown),
+                Some(Duration::from_secs(60)),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_duration_leaves_timer_stopped() {
+        let start = start();
+        let mut stopped = Countdowns::default();
+        stopped.add(timer("Pasta", 60), start);
+        stopped.stop(1);
+        let mut finished = Countdowns::default();
+        finished.add(timer("Pasta", 60), start);
+        ring_and_stop(&mut finished, later(start, 60));
+
+        for mut list in [stopped, finished] {
+            let edited = later(start, 70);
+            list.edit(1, timer("Pasta", 90), edited, &TimeZone::UTC);
+
+            let countdown = list.get(1).unwrap();
+            assert!(countdown.is_stopped());
+            assert_eq!(countdown.remaining(edited), Duration::from_secs(90));
+            assert_eq!(list.next_deadlines(), Deadlines::default());
+        }
     }
 }

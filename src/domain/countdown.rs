@@ -47,7 +47,7 @@ pub struct Countdown {
     /// deadline and `target_utc` are stale then.
     stopped: bool,
     finished: bool,
-    /// The alarm for this expiry has already been stopped by the user.
+    /// The alarm for this expiry has already been dismissed by the user.
     fired: bool,
     /// When a snoozed alarm rings again, on the system clock.
     snoozed_until: Option<Timestamp>,
@@ -244,7 +244,7 @@ impl Countdown {
         self.snoozed_until
     }
 
-    /// Stopped by the user, so it will not ring again.
+    /// Dismissed by the user, so it will not ring again.
     pub fn is_fired(&self) -> bool {
         self.fired
     }
@@ -269,8 +269,8 @@ impl Countdown {
         was_ringing
     }
 
-    /// Starts the next round of a stopped countdown, if it repeats. One whose
-    /// next round cannot be represented stays stopped.
+    /// Starts the next round of a dismissed countdown, if it repeats. One whose
+    /// next round cannot be represented stays dismissed.
     pub fn rearm(&mut self, now: Now, zone: &TimeZone) {
         if !self.fired {
             return;
@@ -319,6 +319,28 @@ impl Countdown {
     /// Whether time is running out: not paused, stopped or expired.
     pub fn is_counting(&self) -> bool {
         !self.finished && !self.stopped && self.paused.is_none()
+    }
+
+    /// Whether this is a timer that is still going to ring, or ringing, so that
+    /// its duration must not change until it is stopped.
+    pub fn duration_locked(&self) -> bool {
+        matches!(self.kind, Kind::Timer { .. }) && !self.stopped && !self.fired
+    }
+
+    /// Gives a stopped or dismissed timer a new duration, leaving it stopped.
+    /// Returns `false`, changing nothing, for anything else.
+    pub fn set_duration(&mut self, duration: Duration) -> bool {
+        let Kind::Timer { deadline, .. } = self.kind else {
+            return false;
+        };
+        if self.duration_locked() {
+            return false;
+        }
+        self.kind = Kind::Timer { duration, deadline };
+        self.stopped = true;
+        self.finished = false;
+        self.fired = false;
+        true
     }
 
     /// Takes a running, paused or snoozed timer back to its whole duration,
