@@ -1,9 +1,11 @@
 //! The settings panel: starting with Windows, the alarm sound and updates.
 
+use std::path::PathBuf;
+
 use eframe::egui::{self, ComboBox, Id, Modal};
 
 use crate::domain::window::AlarmSound;
-use crate::platform::Autostart;
+use crate::platform::{self, Autostart};
 use crate::update::{Status, UpdateError};
 
 /// What the open panel shows besides the preferences.
@@ -12,6 +14,8 @@ pub struct Panel {
     pub autostart: Option<bool>,
     /// The last change to it was refused.
     pub failed: bool,
+    /// The user's own sound file can be played.
+    pub custom: bool,
 }
 
 pub enum SettingsAction {
@@ -25,6 +29,8 @@ pub enum SettingsAction {
 #[derive(Default)]
 pub struct Settings {
     autostart: Option<Box<dyn Autostart>>,
+    /// Where the user's own sound file would be.
+    custom_sound: Option<PathBuf>,
     panel: Option<Panel>,
 }
 
@@ -32,6 +38,7 @@ impl Settings {
     pub fn new(autostart: Option<Box<dyn Autostart>>) -> Self {
         Self {
             autostart,
+            custom_sound: None,
             panel: None,
         }
     }
@@ -41,11 +48,19 @@ impl Settings {
         self.panel.as_ref()
     }
 
-    /// Reads the setting again, as it can be changed outside the app.
+    pub fn set_custom_sound(&mut self, path: Option<PathBuf>) {
+        self.custom_sound = path;
+    }
+
+    /// Reads the settings again, as they can be changed outside the app.
     pub fn open(&mut self) {
         self.panel = Some(Panel {
             autostart: self.autostart.as_ref().map(|it| it.is_enabled()),
             failed: false,
+            custom: self
+                .custom_sound
+                .as_deref()
+                .is_some_and(platform::is_playable),
         });
     }
 
@@ -94,11 +109,11 @@ impl Settings {
             ui.horizontal(|ui| {
                 let mut chosen = sound;
                 ComboBox::from_id_salt("sound")
-                    .selected_text(label(sound))
+                    .selected_text(label(sound, panel.custom))
                     .show_ui(ui, |ui| {
-                        for number in AlarmSound::MIN..=AlarmSound::MAX {
-                            let option = AlarmSound::new(number.into());
-                            ui.selectable_value(&mut chosen, option, label(option));
+                        for option in sound_options(panel.custom) {
+                            let text = label(option, panel.custom);
+                            ui.selectable_value(&mut chosen, option, text);
                         }
                     });
                 if chosen != sound {
@@ -165,6 +180,61 @@ fn failure(error: UpdateError) -> &'static str {
     }
 }
 
-fn label(sound: AlarmSound) -> String {
-    format!("Alarma {}", sound.get())
+/// The sounds that can be chosen.
+fn sound_options(custom: bool) -> impl Iterator<Item = AlarmSound> {
+    (AlarmSound::MIN..=AlarmSound::MAX)
+        .map(|number| AlarmSound::new(number.into()))
+        .chain(custom.then_some(AlarmSound::CUSTOM))
+}
+
+fn label(sound: AlarmSound, custom: bool) -> String {
+    match (sound == AlarmSound::CUSTOM, custom) {
+        (false, _) => format!("Alarma {}", sound.get()),
+        (true, true) => "Personalizada".to_owned(),
+        (true, false) => "Personalizada (no encontrada)".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Opens the panel with the user's own file expected at `path`.
+    fn offers_custom(path: Option<std::path::PathBuf>) -> bool {
+        let mut settings = Settings::default();
+        settings.set_custom_sound(path);
+        settings.open();
+        settings.panel().unwrap().custom
+    }
+
+    #[test]
+    fn custom_option_needs_a_playable_file() {
+        let file = std::env::temp_dir().join(format!("enitimer-option-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        assert!(!offers_custom(None));
+        assert!(!offers_custom(Some(file.clone())));
+
+        std::fs::write(
+            &file,
+            b"RIFF\x26\0\0\0WAVEfmt \x02\0\0\0\x01\0data\x02\0\0\0\0\0",
+        )
+        .unwrap();
+        assert!(offers_custom(Some(file.clone())));
+        std::fs::remove_file(&file).unwrap();
+
+        assert_eq!(sound_options(false).count(), 10);
+        assert!(sound_options(false).all(|sound| sound != AlarmSound::CUSTOM));
+        assert_eq!(sound_options(true).count(), 11);
+        assert_eq!(sound_options(true).last(), Some(AlarmSound::CUSTOM));
+    }
+
+    #[test]
+    fn missing_custom_choice_says_so() {
+        assert_eq!(label(AlarmSound::new(3), false), "Alarma 3");
+        assert_eq!(label(AlarmSound::CUSTOM, true), "Personalizada");
+        assert_eq!(
+            label(AlarmSound::CUSTOM, false),
+            "Personalizada (no encontrada)"
+        );
+    }
 }

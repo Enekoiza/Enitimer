@@ -1013,4 +1013,18 @@ pub mod tests {
         assert!(!expired.contains(&1));
         assert!(loaded.countdowns.get(1).unwrap().is_stopped());
     }
+
+    #[test]
+    fn custom_sound_round_trips() {
+        let dir = TempDir::new("custom-sound");
+        let storage = Storage::new(dir.file());
+        let window = Preferences {
+            sound: AlarmSound::CUSTOM,
+            ..Preferences::default()
+        };
+
+        storage.save(&Countdowns::default(), &window).unwrap();
+
+        assert_eq!(storage.load(start()).window.sound, AlarmSound::CUSTOM);
+    }
 }

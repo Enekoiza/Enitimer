@@ -33,6 +33,8 @@ use crate::update::{Status, Updater};
 
 /// How often the session lock is checked while an alarm is pending.
 const ALARM_POLL: Duration = Duration::from_secs(1);
+/// The user's own alarm sound, in the data folder.
+const CUSTOM_SOUND_FILE: &str = "alarm.wav";
 /// After changing view the window still reports its old shape for a moment.
 const RESHAPE_GRACE: Duration = Duration::from_millis(500);
 
@@ -101,10 +103,11 @@ impl App {
         let tray = Tray::new(on_event);
 
         let waker = ctx.clone();
+        let custom_sound = custom_sound_path(Storage::default_path());
         let mut app = Self::with(
             AppState::load(Storage::default_path(), Now::read()),
             Scheduler::spawn(move || waker.request_repaint()),
-            Alarm::new(Box::new(platform::SystemSound)),
+            Alarm::new(Box::new(platform::SystemSound::new(custom_sound.clone()))),
             Notices::new(Box::new(platform::Toasts::new())),
             Box::new(platform::is_session_locked),
             TimeZone::system(),
@@ -118,10 +121,16 @@ impl App {
             platform::RunKey::current()
                 .map(|run_key| Box::new(run_key) as Box<dyn platform::Autostart>),
         );
+        app.offer_custom_sound(custom_sound);
         app.autostarted = autostarted;
         app.has_tray = tray.is_some();
         app.tray = tray;
         app
+    }
+
+    /// Lets the settings offer the user's own sound, expected at `path`.
+    fn offer_custom_sound(&mut self, path: Option<PathBuf>) {
+        self.settings.set_custom_sound(path);
     }
 
     fn with(
@@ -757,6 +766,11 @@ fn timer_controls(ui: &mut egui::Ui, countdown: &Countdown, action: &mut Option<
             ui.weak("En pausa");
         }
     });
+}
+
+/// Where the user's own alarm sound goes: next to the data file.
+fn custom_sound_path(data: Option<PathBuf>) -> Option<PathBuf> {
+    data.map(|data| data.with_file_name(CUSTOM_SOUND_FILE))
 }
 
 /// The option offered for a date.
@@ -1619,5 +1633,24 @@ mod tests {
         // The state may change while the form is open.
         app.state.stop(1);
         assert!(!app.editor_duration_locked(), "stopped");
+    }
+
+    #[test]
+    fn settings_offer_the_sound_in_the_data_folder() {
+        let dir = crate::storage::tests::TempDir::new("sound-in-data-folder");
+        let sound = dir.file().with_file_name("alarm.wav");
+        assert_eq!(custom_sound_path(Some(dir.file())), Some(sound.clone()));
+        assert_eq!(custom_sound_path(None), None);
+        std::fs::write(
+            &sound,
+            b"RIFF\x26\0\0\0WAVEfmt \x02\0\0\0\x01\0data\x02\0\0\0\0\0",
+        )
+        .unwrap();
+
+        let mut app = app();
+        app.offer_custom_sound(custom_sound_path(Some(dir.file())));
+        app.settings.open();
+
+        assert!(app.settings.panel().unwrap().custom);
     }
 }

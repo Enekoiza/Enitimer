@@ -77,17 +77,21 @@ impl Default for SnoozeMinutes {
     }
 }
 
-/// Which of the Windows alarm sounds, `Alarm01` to `Alarm10`, the alarm plays.
+/// Which sound the alarm plays: one of the Windows alarm sounds, `Alarm01` to
+/// `Alarm10`, or the user's own file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlarmSound(u8);
 
 impl AlarmSound {
     pub const MIN: u8 = 1;
+    /// The last of the Windows sounds.
     pub const MAX: u8 = 10;
+    /// The user's own file.
+    pub const CUSTOM: Self = Self(Self::MAX + 1);
 
     /// Values out of range are brought to the nearest limit.
     pub fn new(number: u32) -> Self {
-        Self(number.clamp(Self::MIN.into(), Self::MAX.into()) as u8)
+        Self(number.clamp(Self::MIN.into(), Self::CUSTOM.0.into()) as u8)
     }
 
     pub fn get(self) -> u8 {
@@ -202,6 +206,12 @@ mod tests {
         assert_eq!(AlarmSound::default().get(), 1);
         assert_eq!(AlarmSound::new(0).get(), 1);
         assert_eq!(AlarmSound::new(7).get(), 7);
-        assert_eq!(AlarmSound::new(99).get(), 10);
+        assert_eq!(AlarmSound::new(99).get(), 11);
+    }
+
+    #[test]
+    fn custom_sound_is_a_valid_choice() {
+        assert_eq!(AlarmSound::new(11), AlarmSound::CUSTOM);
+        assert_ne!(AlarmSound::new(10), AlarmSound::CUSTOM);
     }
 }
