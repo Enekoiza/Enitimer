@@ -5,6 +5,7 @@ use jiff::tz::TimeZone;
 
 use crate::domain::countdown::{Countdown, Kind};
 use crate::domain::draft::{Draft, DraftError};
+use crate::domain::repeat::Repeat;
 
 const ONE_DAY_SECS: i64 = 86_400;
 
@@ -22,6 +23,9 @@ pub struct Editor {
     pub day: i8,
     pub hour: i8,
     pub minute: i8,
+    pub timer_repeats: bool,
+    /// Never, daily or weekly.
+    pub date_repeat: Repeat,
     pub error: Option<DraftError>,
     /// True until the form is first drawn: the name gets focus then, and Enter
     /// is ignored because it may be the key press that opened the editor.
@@ -46,6 +50,8 @@ impl Editor {
             day: local.day(),
             hour: local.hour(),
             minute: local.minute(),
+            timer_repeats: false,
+            date_repeat: Repeat::Never,
             error: None,
             just_opened: true,
         }
@@ -55,6 +61,10 @@ impl Editor {
         let mut editor = Self::new(countdown.target_utc(), zone);
         editor.id = Some(countdown.id());
         editor.name = countdown.name().to_owned();
+        match countdown.kind() {
+            Kind::Timer { .. } => editor.timer_repeats = countdown.repeat() == Repeat::Restart,
+            Kind::Date => editor.date_repeat = countdown.repeat(),
+        }
 
         match countdown.kind() {
             Kind::Timer { duration, .. } => {
@@ -86,6 +96,7 @@ impl Editor {
                 day: self.day,
                 hour: self.hour,
                 minute: self.minute,
+                repeat: self.date_repeat,
             }
         } else {
             Draft::Timer {
@@ -93,6 +104,11 @@ impl Editor {
                 hours: self.hours,
                 minutes: self.minutes,
                 seconds: self.seconds,
+                repeat: if self.timer_repeats {
+                    Repeat::Restart
+                } else {
+                    Repeat::Never
+                },
             }
         }
     }
@@ -121,6 +137,7 @@ mod tests {
                 hours: 1,
                 minutes: 2,
                 seconds: 3,
+                repeat: Repeat::Never,
             }
         );
 
@@ -134,7 +151,35 @@ mod tests {
                 day: 15,
                 hour: 12,
                 minute: 30,
+                repeat: Repeat::Never,
             }
         );
+    }
+
+    #[test]
+    fn editing_keeps_repeat() {
+        let now = Now {
+            mono: Instant::now(),
+            utc: "2026-01-01T10:00:00Z".parse().unwrap(),
+        };
+        let mut timer = Countdown::timer(1, "Pomodoro".into(), Duration::from_secs(60), now);
+        timer.set_repeat(Repeat::Restart);
+        let mut date = Countdown::date(2, "Basura".into(), now.utc);
+        date.set_repeat(Repeat::Weekly);
+
+        let repeat = |countdown| match Editor::edit(countdown, &TimeZone::UTC).draft() {
+            Draft::Timer { repeat, .. } | Draft::Date { repeat, .. } => repeat,
+        };
+
+        assert_eq!(repeat(&timer), Repeat::Restart);
+        assert_eq!(repeat(&date), Repeat::Weekly);
+        let fresh = Editor::new(now.utc, &TimeZone::UTC);
+        assert!(matches!(
+            fresh.draft(),
+            Draft::Timer {
+                repeat: Repeat::Never,
+                ..
+            }
+        ));
     }
 }

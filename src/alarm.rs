@@ -1,9 +1,13 @@
 //! Decides when the alarm sound plays and when it is announced.
 
+use crate::domain::window::AlarmSound;
+
 /// A sound that repeats until it is stopped.
 pub trait Sound {
-    fn start(&mut self);
+    fn start(&mut self, sound: AlarmSound);
     fn stop(&mut self);
+    /// Plays it once, to let the user hear it.
+    fn preview(&mut self, sound: AlarmSound);
 }
 
 pub struct Alarm {
@@ -19,15 +23,22 @@ impl Alarm {
         }
     }
 
+    /// Does nothing while the alarm itself is playing.
+    pub fn preview(&mut self, sound: AlarmSound) {
+        if !self.playing {
+            self.sound.preview(sound);
+        }
+    }
+
     /// Plays while something is ringing and the PC is not locked.
-    pub fn update(&mut self, ringing: bool, locked: bool) {
+    pub fn update(&mut self, ringing: bool, locked: bool, sound: AlarmSound) {
         let play = ringing && !locked;
         if play == self.playing {
             return;
         }
         self.playing = play;
         if play {
-            self.sound.start();
+            self.sound.start(sound);
         } else {
             self.sound.stop();
         }
@@ -36,7 +47,7 @@ impl Alarm {
 
 impl Drop for Alarm {
     fn drop(&mut self) {
-        self.update(false, false);
+        self.update(false, false, AlarmSound::default());
     }
 }
 
@@ -100,18 +111,26 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::domain::window::AlarmSound;
 
     type Calls = Rc<RefCell<Vec<&'static str>>>;
 
     struct Recorder(Calls);
 
     impl Sound for Recorder {
-        fn start(&mut self) {
-            self.0.borrow_mut().push("start");
+        fn start(&mut self, sound: AlarmSound) {
+            self.0.borrow_mut().push(match sound.get() {
+                1 => "start",
+                _ => "start other",
+            });
         }
 
         fn stop(&mut self) {
             self.0.borrow_mut().push("stop");
+        }
+
+        fn preview(&mut self, _sound: AlarmSound) {
+            self.0.borrow_mut().push("preview");
         }
     }
 
@@ -124,8 +143,8 @@ mod tests {
     fn starts_sound_once_while_ringing() {
         let (mut alarm, calls) = alarm();
 
-        alarm.update(true, false);
-        alarm.update(true, false);
+        alarm.update(true, false, AlarmSound::default());
+        alarm.update(true, false, AlarmSound::default());
 
         assert_eq!(*calls.borrow(), ["start"]);
     }
@@ -134,20 +153,20 @@ mod tests {
     fn stays_silent_while_locked() {
         let (mut alarm, calls) = alarm();
 
-        alarm.update(true, true);
+        alarm.update(true, true, AlarmSound::default());
         assert!(calls.borrow().is_empty());
 
-        alarm.update(true, false);
-        alarm.update(true, true);
+        alarm.update(true, false, AlarmSound::default());
+        alarm.update(true, true, AlarmSound::default());
         assert_eq!(*calls.borrow(), ["start", "stop"], "locking silences it");
     }
 
     #[test]
     fn starts_on_unlock() {
         let (mut alarm, calls) = alarm();
-        alarm.update(true, true);
+        alarm.update(true, true, AlarmSound::default());
 
-        alarm.update(true, false);
+        alarm.update(true, false, AlarmSound::default());
 
         assert_eq!(*calls.borrow(), ["start"]);
     }
@@ -155,19 +174,28 @@ mod tests {
     #[test]
     fn stops_when_nothing_rings() {
         let (mut alarm, calls) = alarm();
-        alarm.update(false, false);
+        alarm.update(false, false, AlarmSound::default());
         assert!(calls.borrow().is_empty());
-        alarm.update(true, false);
+        alarm.update(true, false, AlarmSound::default());
 
-        alarm.update(false, false);
+        alarm.update(false, false, AlarmSound::default());
 
         assert_eq!(*calls.borrow(), ["start", "stop"]);
     }
 
     #[test]
+    fn starts_with_the_chosen_sound() {
+        let (mut alarm, calls) = alarm();
+
+        alarm.update(true, false, AlarmSound::new(3));
+
+        assert_eq!(*calls.borrow(), ["start other"]);
+    }
+
+    #[test]
     fn dropping_stops_the_sound() {
         let (mut alarm, calls) = alarm();
-        alarm.update(true, false);
+        alarm.update(true, false, AlarmSound::default());
 
         drop(alarm);
 

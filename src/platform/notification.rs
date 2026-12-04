@@ -1,9 +1,8 @@
 //! Windows toast notifications.
 
 use tauri_winrt_notification::Toast;
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 
-use super::wide;
+use super::registry;
 use crate::alarm::Notifier;
 
 /// Identifies the app to Windows, which names its toasts after it.
@@ -34,19 +33,7 @@ impl Notifier for Toasts {
 }
 
 fn register() {
-    let key = wide(&format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
-    let name = wide("DisplayName");
-    let value = wide(DISPLAY_NAME);
-    // SAFETY: all three are NUL-terminated and outlive the call, and the size
-    // is that of `value` in bytes. A failure only means no toasts.
-    unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            name.as_ptr(),
-            REG_SZ,
-            value.as_ptr().cast(),
-            size_of_val(value.as_slice()) as u32,
-        );
-    }
+    let key = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
+    // A failure only means no toasts.
+    let _ = registry::set_string(&key, "DisplayName", DISPLAY_NAME);
 }

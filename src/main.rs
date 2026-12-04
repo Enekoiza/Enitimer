@@ -14,13 +14,26 @@ use eframe::icon_data::from_png_bytes;
 const APP_NAME: &str = "EniTimer";
 
 fn main() -> eframe::Result {
+    let autostarted = std::env::args().any(|argument| argument == platform::AUTOSTART_FLAG);
+
     // A second copy would save over the first one's countdowns.
     let Some(_instance) = platform::SingleInstance::claim() else {
+        // Nobody asked to see the app, so the first copy is left alone.
+        if autostarted {
+            return Ok(());
+        }
         // The first copy may be hidden, and only it can show itself again; this
         // one, having the user's attention, then brings it to the front.
         platform::show_running_copy(APP_NAME, platform::WAIT_FOR_WINDOW);
         return Ok(());
     };
+
+    // A development build must not take over the entry.
+    if !cfg!(debug_assertions)
+        && let Some(run_key) = platform::RunKey::current()
+    {
+        run_key.refresh();
+    }
 
     // Without it, eframe puts its own icon on the window.
     let icon = from_png_bytes(include_bytes!("../assets/enitimer.png")).unwrap_or_default();
@@ -38,6 +51,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(ui::app::App::new(&cc.egui_ctx)))),
+        Box::new(move |cc| Ok(Box::new(ui::app::App::new(&cc.egui_ctx, autostarted)))),
     )
 }

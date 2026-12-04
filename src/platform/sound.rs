@@ -9,8 +9,8 @@ use windows_sys::Win32::Media::Audio::{
 
 use super::wide;
 use crate::alarm::Sound;
+use crate::domain::window::AlarmSound;
 
-const ALARM_FILE: &str = "Alarm01.wav";
 const FALLBACK_ALIAS: &str = "SystemExclamation";
 
 /// What the alarm plays.
@@ -20,15 +20,25 @@ enum Source {
     SystemAlias,
 }
 
-fn alarm_source(windows_dir: Option<&Path>) -> Source {
+/// The chosen file, else the first one, else the system alias.
+fn alarm_source(windows_dir: Option<&Path>, sound: AlarmSound) -> Source {
     windows_dir
-        .map(|dir| dir.join("Media").join(ALARM_FILE))
-        .filter(|file| file.is_file())
+        .and_then(|dir| {
+            [sound, AlarmSound::default()]
+                .into_iter()
+                .map(|sound| dir.join("Media").join(file_name(sound)))
+                .find(|file| file.is_file())
+        })
         .map_or(Source::SystemAlias, Source::File)
 }
 
-/// Plays `source` in a loop. Returns whether Windows accepted it.
-fn play(source: &Source) -> bool {
+fn file_name(sound: AlarmSound) -> String {
+    format!("Alarm{:02}.wav", sound.get())
+}
+
+/// `mode` adds to the flags, such as looping. Returns whether Windows accepted
+/// it.
+fn play(source: &Source, mode: u32) -> bool {
     let (name, kind) = match source {
         Source::File(path) => (
             path.as_os_str().encode_wide().chain([0]).collect(),
@@ -38,12 +48,14 @@ fn play(source: &Source) -> bool {
     };
     // SAFETY: `name` is NUL-terminated and outlives the call, and a module
     // handle is only needed for resources.
-    unsafe {
-        PlaySoundW(
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            kind | SND_ASYNC | SND_LOOP,
-        ) != 0
+    unsafe { PlaySoundW(name.as_ptr(), std::ptr::null_mut(), kind | SND_ASYNC | mode) != 0 }
+}
+
+fn play_choice(sound: AlarmSound, mode: u32) {
+    let windows_dir = std::env::var_os("SystemRoot").map(PathBuf::from);
+    let source = alarm_source(windows_dir.as_deref(), sound);
+    if !play(&source, mode) && source != Source::SystemAlias {
+        play(&Source::SystemAlias, mode);
     }
 }
 
@@ -51,12 +63,12 @@ fn play(source: &Source) -> bool {
 pub struct SystemSound;
 
 impl Sound for SystemSound {
-    fn start(&mut self) {
-        let windows_dir = std::env::var_os("SystemRoot").map(PathBuf::from);
-        let source = alarm_source(windows_dir.as_deref());
-        if !play(&source) && source != Source::SystemAlias {
-            play(&Source::SystemAlias);
-        }
+    fn start(&mut self, sound: AlarmSound) {
+        play_choice(sound, SND_LOOP);
+    }
+
+    fn preview(&mut self, sound: AlarmSound) {
+        play_choice(sound, 0);
     }
 
     fn stop(&mut self) {
@@ -75,13 +87,57 @@ mod tests {
         let media = windows.join("Media");
         std::fs::create_dir_all(&media).unwrap();
 
-        assert_eq!(alarm_source(Some(&windows)), Source::SystemAlias);
-        assert_eq!(alarm_source(None), Source::SystemAlias);
+        let first = AlarmSound::default();
+        assert_eq!(alarm_source(Some(&windows), first), Source::SystemAlias);
+        assert_eq!(alarm_source(None, first), Source::SystemAlias);
 
         std::fs::write(media.join("Alarm01.wav"), "").unwrap();
         assert_eq!(
-            alarm_source(Some(&windows)),
+            alarm_source(Some(&windows), first),
             Source::File(media.join("Alarm01.wav"))
+        );
+
+        std::fs::remove_dir_all(&windows).unwrap();
+    }
+
+    /// A fake Windows folder holding the given sound files.
+    fn windows_with(test: &str, files: &[&str]) -> PathBuf {
+        let windows = std::env::temp_dir().join(format!("enitimer-{test}-{}", std::process::id()));
+        let media = windows.join("Media");
+        std::fs::create_dir_all(&media).unwrap();
+        for file in files {
+            std::fs::write(media.join(file), "").unwrap();
+        }
+        windows
+    }
+
+    #[test]
+    fn chosen_file_is_used() {
+        let windows = windows_with(
+            "sound-chosen",
+            &["Alarm01.wav", "Alarm07.wav", "Alarm10.wav"],
+        );
+        let media = windows.join("Media");
+
+        assert_eq!(
+            alarm_source(Some(&windows), AlarmSound::new(7)),
+            Source::File(media.join("Alarm07.wav"))
+        );
+        assert_eq!(
+            alarm_source(Some(&windows), AlarmSound::new(10)),
+            Source::File(media.join("Alarm10.wav"))
+        );
+
+        std::fs::remove_dir_all(&windows).unwrap();
+    }
+
+    #[test]
+    fn missing_choice_falls_back_to_alarm01() {
+        let windows = windows_with("sound-fallback", &["Alarm01.wav"]);
+
+        assert_eq!(
+            alarm_source(Some(&windows), AlarmSound::new(4)),
+            Source::File(windows.join("Media").join("Alarm01.wav"))
         );
 
         std::fs::remove_dir_all(&windows).unwrap();

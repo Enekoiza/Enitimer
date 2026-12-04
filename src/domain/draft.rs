@@ -8,6 +8,7 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 
 use super::list::Spec;
+use super::repeat::Repeat;
 
 /// What the user has typed. Dates are in local time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub enum Draft {
         hours: u32,
         minutes: u32,
         seconds: u32,
+        repeat: Repeat,
     },
     Date {
         name: String,
@@ -25,6 +27,7 @@ pub enum Draft {
         day: i8,
         hour: i8,
         minute: i8,
+        repeat: Repeat,
     },
 }
 
@@ -59,6 +62,7 @@ impl Draft {
                 hours,
                 minutes,
                 seconds,
+                repeat,
             } => {
                 let total = u64::from(hours) * 3_600 + u64::from(minutes) * 60 + u64::from(seconds);
                 if total == 0 {
@@ -67,6 +71,7 @@ impl Draft {
                 Ok(Spec::Timer {
                     name: name_or(name, "Temporizador"),
                     duration: Duration::from_secs(total),
+                    repeat,
                 })
             }
             Self::Date {
@@ -76,6 +81,7 @@ impl Draft {
                 day,
                 hour,
                 minute,
+                repeat,
             } => {
                 let target = DateTime::new(year, month, day, hour, minute, 0, 0)
                     .and_then(|local| zone.to_timestamp(local))
@@ -86,6 +92,7 @@ impl Draft {
                 Ok(Spec::Date {
                     name: name_or(name, "Cuenta atrás"),
                     target,
+                    repeat,
                 })
             }
         }
@@ -102,6 +109,7 @@ fn name_or(name: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::repeat::Repeat;
 
     fn now() -> Timestamp {
         "2026-01-01T10:00:00Z".parse().unwrap()
@@ -109,6 +117,7 @@ mod tests {
 
     fn timer(name: &str, hours: u32, minutes: u32, seconds: u32) -> Draft {
         Draft::Timer {
+            repeat: Repeat::Never,
             name: name.into(),
             hours,
             minutes,
@@ -118,6 +127,7 @@ mod tests {
 
     fn date(name: &str, year: i16, month: i8, day: i8, hour: i8) -> Draft {
         Draft::Date {
+            repeat: Repeat::Never,
             name: name.into(),
             year,
             month,
@@ -140,6 +150,7 @@ mod tests {
         assert_eq!(
             validate(&timer("Pasta", 1, 2, 3)),
             Ok(Spec::Timer {
+                repeat: Repeat::Never,
                 name: "Pasta".into(),
                 duration: Duration::from_secs(3_723),
             })
@@ -191,6 +202,7 @@ mod tests {
         assert_eq!(
             spec,
             Ok(Spec::Date {
+                repeat: Repeat::Never,
                 name: "Viaje".into(),
                 target: "2027-06-15T10:00:00Z".parse().unwrap(),
             })

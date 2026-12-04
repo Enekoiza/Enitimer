@@ -7,7 +7,7 @@ use jiff::tz::TimeZone;
 use crate::domain::countdown::{Countdown, Now};
 use crate::domain::draft::{Draft, DraftError};
 use crate::domain::list::Countdowns;
-use crate::domain::window::{Mode, Preferences, SnoozeMinutes};
+use crate::domain::window::{AlarmSound, Mode, Preferences, SnoozeMinutes};
 use crate::storage::{LoadWarning, Storage};
 
 pub struct AppState {
@@ -88,7 +88,7 @@ impl AppState {
     ) -> Result<(), DraftError> {
         let current = self.countdowns.get(id).map(Countdown::target_utc);
         let spec = draft.validate(now.utc, zone, current)?;
-        if self.countdowns.edit(id, spec, now) {
+        if self.countdowns.edit(id, spec, now, zone) {
             self.save();
         }
         Ok(())
@@ -137,6 +137,13 @@ impl AppState {
         self.window.snooze = minutes;
     }
 
+    pub fn set_sound(&mut self, sound: AlarmSound) {
+        if self.window.sound != sound {
+            self.window.sound = sound;
+            self.save();
+        }
+    }
+
     /// Snoozes every pending alarm.
     pub fn snooze_alarm(&mut self, now: Now) {
         let delay = self.window.snooze.duration();
@@ -155,8 +162,8 @@ impl AppState {
     }
 
     /// Stops every pending alarm.
-    pub fn stop_alarm(&mut self) {
-        if self.countdowns.dismiss_ringing() {
+    pub fn stop_alarm(&mut self, now: Now, zone: &TimeZone) {
+        if self.countdowns.dismiss_ringing(now, zone) {
             self.save();
         }
     }
@@ -198,7 +205,8 @@ mod tests {
 
     use super::*;
     use crate::domain::countdown::Countdown;
-    use crate::domain::window::{Mode, Position, SnoozeMinutes};
+    use crate::domain::repeat::Repeat;
+    use crate::domain::window::{AlarmSound, Mode, Position, SnoozeMinutes};
     use crate::storage::tests::TempDir;
 
     fn start() -> Now {
@@ -210,6 +218,7 @@ mod tests {
 
     fn timer(name: &str, minutes: u32) -> Draft {
         Draft::Timer {
+            repeat: Repeat::Never,
             name: name.into(),
             hours: 0,
             minutes,
@@ -343,7 +352,7 @@ mod tests {
         state.tick(expired);
         assert_eq!(state.countdowns().ringing().len(), 1);
 
-        state.stop_alarm();
+        state.stop_alarm(start(), &TimeZone::UTC);
 
         assert!(state.countdowns().ringing().is_empty());
         assert!(state_in(&dir).countdowns().ringing().is_empty());
@@ -402,5 +411,44 @@ mod tests {
         state.restart(1, start());
         assert!(!saved(&dir).contains("\"snoozed_until\""));
         assert!(saved(&dir).contains("\"running\""));
+    }
+
+    #[test]
+    fn changing_sound_saves_it() {
+        let dir = TempDir::new("state-sound");
+        let mut state = state_in(&dir);
+
+        state.set_sound(AlarmSound::new(4));
+
+        assert_eq!(state_in(&dir).window().sound, AlarmSound::new(4));
+    }
+
+    #[test]
+    fn stop_alarm_saves_the_next_occurrence() {
+        let dir = TempDir::new("state-repeat");
+        let mut state = state_in(&dir);
+        let draft = Draft::Timer {
+            name: "Pomodoro".into(),
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+            repeat: Repeat::Restart,
+        };
+        state.create(&draft, start(), &TimeZone::UTC).unwrap();
+        let expired = Now {
+            mono: start().mono + Duration::from_secs(90),
+            utc: start().utc + Duration::from_secs(90),
+        };
+        state.tick(expired);
+
+        state.stop_alarm(expired, &TimeZone::UTC);
+
+        let saved = state_in(&dir);
+        let countdown = &saved.countdowns().items()[0];
+        assert!(!countdown.is_finished());
+        assert_eq!(
+            countdown.target_utc(),
+            expired.utc + Duration::from_secs(60)
+        );
     }
 }

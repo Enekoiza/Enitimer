@@ -77,6 +77,30 @@ impl Default for SnoozeMinutes {
     }
 }
 
+/// Which of the Windows alarm sounds, `Alarm01` to `Alarm10`, the alarm plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlarmSound(u8);
+
+impl AlarmSound {
+    pub const MIN: u8 = 1;
+    pub const MAX: u8 = 10;
+
+    /// Values out of range are brought to the nearest limit.
+    pub fn new(number: u32) -> Self {
+        Self(number.clamp(Self::MIN.into(), Self::MAX.into()) as u8)
+    }
+
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for AlarmSound {
+    fn default() -> Self {
+        Self(Self::MIN)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Preferences {
     pub mode: Mode,
@@ -85,6 +109,7 @@ pub struct Preferences {
     pub widget: Option<Position>,
     /// The last snooze length chosen.
     pub snooze: SnoozeMinutes,
+    pub sound: AlarmSound,
 }
 
 impl Preferences {
@@ -113,6 +138,7 @@ mod tests {
             },
             widget: Some(Position::new([100.0, 100.0], 1.0)),
             snooze: SnoozeMinutes::default(),
+            sound: AlarmSound::default(),
         };
 
         prefs.discard_offscreen(1.0, |p| p[0] >= 0.0);
@@ -137,6 +163,7 @@ mod tests {
             },
             widget: Some(Position::new([1000.0, 0.0], 2.0)),
             snooze: SnoozeMinutes::default(),
+            sound: AlarmSound::default(),
         };
 
         prefs.discard_offscreen(1.0, |[x, _]| x < 1500.0);
@@ -168,5 +195,13 @@ mod tests {
             SnoozeMinutes::new(2).duration(),
             std::time::Duration::from_secs(120)
         );
+    }
+
+    #[test]
+    fn sound_out_of_range_is_clamped() {
+        assert_eq!(AlarmSound::default().get(), 1);
+        assert_eq!(AlarmSound::new(0).get(), 1);
+        assert_eq!(AlarmSound::new(7).get(), 7);
+        assert_eq!(AlarmSound::new(99).get(), 10);
     }
 }
