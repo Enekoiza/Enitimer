@@ -7,6 +7,10 @@ mod platform;
 mod scheduler;
 mod storage;
 mod ui;
+mod update;
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use eframe::egui::ViewportBuilder;
 use eframe::icon_data::from_png_bytes;
@@ -17,7 +21,7 @@ fn main() -> eframe::Result {
     let autostarted = std::env::args_os().any(|argument| argument == platform::AUTOSTART_FLAG);
 
     // A second copy would save over the first one's countdowns.
-    let Some(_instance) = platform::SingleInstance::claim() else {
+    let Some(instance) = platform::SingleInstance::claim() else {
         // Nobody asked to see the app, so the first copy is left alone.
         if autostarted {
             return Ok(());
@@ -47,9 +51,23 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    let restart = Rc::new(Cell::new(None));
+    let for_app = Rc::clone(&restart);
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(ui::app::App::new(&cc.egui_ctx, autostarted)))),
-    )
+        Box::new(move |cc| {
+            let app = ui::app::App::new(&cc.egui_ctx, autostarted, for_app);
+            Ok(Box::new(app))
+        }),
+    )?;
+
+    // Released first, or the new copy would take this one for a running app and
+    // close at once.
+    drop(instance);
+    if let Some(exe) = restart.take() {
+        // This copy has already closed, so there is nowhere to report to.
+        let _ = std::process::Command::new(exe).spawn();
+    }
+    Ok(())
 }
