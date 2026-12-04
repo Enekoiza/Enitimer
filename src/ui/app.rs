@@ -1,6 +1,10 @@
 //! Connects the state to the window: which view is shown, the alarm and the
 //! normal window with its list, form and delete confirmation.
 
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -24,6 +28,7 @@ use crate::ui::remaining_text;
 use crate::ui::settings::{Settings, SettingsAction};
 use crate::ui::state::AppState;
 use crate::ui::widget::{self, WidgetAction};
+use crate::update::{Status, Updater};
 
 /// How often the session lock is checked while an alarm is pending.
 const ALARM_POLL: Duration = Duration::from_secs(1);
@@ -69,10 +74,17 @@ pub struct App {
     /// eframe shows the window after the first frame, so it is hidden later.
     hide_on_next_frame: bool,
     quitting: bool,
+    /// `None` if this copy cannot update itself.
+    updater: Option<Updater>,
+    /// Set to the executable to start once this copy has closed.
+    restart: Rc<Cell<Option<PathBuf>>>,
+    /// For other threads to ask for a repaint.
+    repaint: egui::Context,
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, autostarted: bool) -> Self {
+    /// `restart` is given the executable to start after an update.
+    pub fn new(ctx: &egui::Context, autostarted: bool, restart: Rc<Cell<Option<PathBuf>>>) -> Self {
         ctx.set_theme(egui::Theme::Dark);
 
         let (sender, events) = mpsc::channel();
@@ -96,6 +108,10 @@ impl App {
             TimeZone::system(),
         );
         app.events = events;
+        app.repaint = ctx.clone();
+        app.restart = restart;
+        app.updater = platform::GitHub::current()
+            .map(|github| Updater::new(Arc::new(github), env!("CARGO_PKG_VERSION")));
         app.settings = Settings::new(
             platform::RunKey::current()
                 .map(|run_key| Box::new(run_key) as Box<dyn platform::Autostart>),
@@ -135,6 +151,9 @@ impl App {
             autostarted: false,
             hide_on_next_frame: false,
             quitting: false,
+            updater: None,
+            restart: Rc::default(),
+            repaint: egui::Context::default(),
         }
     }
 
@@ -193,6 +212,27 @@ impl App {
         opened
     }
 
+    /// Installs a downloaded update and closes, so that it can start. Neither
+    /// an alarm nor a form being filled in is cut off by it. Returns whether
+    /// the update is being held back.
+    fn apply_update(&mut self, ctx: &egui::Context, ringing: bool) -> bool {
+        let Some(updater) = &mut self.updater else {
+            return false;
+        };
+        if updater.poll() != Status::Ready {
+            return false;
+        }
+        if ringing || self.editor.is_some() {
+            return true;
+        }
+        if let Some(exe) = updater.install() {
+            self.state.save_window();
+            self.restart.set(Some(exe));
+            self.quit(ctx);
+        }
+        false
+    }
+
     /// Everything that does not draw. Returns when it needs to run again.
     fn update(&mut self, ctx: &egui::Context, now: Now) -> Option<Duration> {
         let first_frame = self.view.is_none();
@@ -211,6 +251,7 @@ impl App {
 
         let expired = self.state.tick(now);
         let ringing = !self.state.countdowns().ringing().is_empty();
+        let update_held = self.apply_update(ctx, ringing);
         let opened = self.handle_requests(ctx, ringing);
         if ringing && self.hidden {
             self.show_window(ctx);
@@ -249,7 +290,7 @@ impl App {
         }
         self.schedule();
 
-        ringing
+        (ringing || update_held)
             .then_some(ALARM_POLL)
             .into_iter()
             .chain(self.hide_on_next_frame.then_some(Duration::ZERO))
@@ -388,7 +429,8 @@ impl App {
 
         self.form(&ctx);
         self.delete_confirmation(&ctx);
-        if let Some(action) = self.settings.show(&ctx, self.state.window().sound) {
+        let sound = self.state.window().sound;
+        if let Some(action) = self.settings.show(&ctx, sound, self.update_status()) {
             self.on_settings(action);
             ctx.request_repaint();
         }
@@ -399,8 +441,18 @@ impl App {
             SettingsAction::Autostart(enabled) => self.settings.set_autostart(enabled),
             SettingsAction::Sound(sound) => self.state.set_sound(sound),
             SettingsAction::Preview => self.alarm.preview(self.state.window().sound),
+            SettingsAction::CheckUpdate => {
+                if let Some(updater) = &mut self.updater {
+                    let repaint = self.repaint.clone();
+                    updater.start(move || repaint.request_repaint());
+                }
+            }
             SettingsAction::Close => self.settings.close(),
         }
+    }
+
+    fn update_status(&self) -> Option<Status> {
+        self.updater.as_ref().map(Updater::status)
     }
 
     fn widget(&mut self, ui: &mut egui::Ui, now: Now) {
@@ -708,9 +760,9 @@ fn until_next_second(remaining: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
+    use std::cell::RefCell;
 
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::Sender;
 
     use eframe::egui::{Event, Modifiers, RawInput, ViewportEvent, ViewportId};
@@ -720,6 +772,8 @@ mod tests {
     use crate::domain::draft::Draft;
     use crate::domain::window::AlarmSound;
     use crate::platform::Autostart;
+    use crate::update::UpdateError;
+    use crate::update::fake::{FakeSource, INSTALLED_AT, NEW_EXE, finish};
 
     struct Recorder(Rc<RefCell<Vec<&'static str>>>);
 
@@ -1372,5 +1426,117 @@ mod tests {
 
         assert_eq!(app.view, Some(View::Alert), "the next round rings");
         assert_eq!(*fakes.sound.borrow(), ["start", "stop", "start"]);
+    }
+
+    fn app_with_updater(source: FakeSource) -> (App, Arc<FakeSource>) {
+        let source = Arc::new(source);
+        let mut app = app();
+        app.updater = Some(Updater::new(source.clone(), "1.2.0"));
+        (app, source)
+    }
+
+    /// Presses the button and waits for the answer, without a frame in between.
+    fn check_for_update(app: &mut App) -> Status {
+        app.on_settings(SettingsAction::CheckUpdate);
+        finish(app.updater.as_mut().unwrap())
+    }
+
+    #[test]
+    fn check_button_starts_a_search() {
+        let (mut app, source) = app_with_updater(FakeSource::offering("1.2.0"));
+        assert_eq!(app.update_status(), Some(Status::Idle));
+
+        assert_eq!(check_for_update(&mut app), Status::UpToDate);
+
+        assert_eq!(source.searches.load(Ordering::SeqCst), 1);
+        assert_eq!(app.update_status(), Some(Status::UpToDate));
+    }
+
+    #[test]
+    fn installs_and_quits_when_ready() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, source) = app_with_updater(FakeSource::offering("1.3.0"));
+        app.has_tray = true;
+        update(&ctx, &mut app, now);
+        assert_eq!(check_for_update(&mut app), Status::Ready);
+
+        let sent = commands(&ctx, &mut app, now, RawInput::default());
+
+        assert!(sent.contains(&ViewportCommand::Close));
+        assert_eq!(*source.installed.lock().unwrap(), [NEW_EXE.to_vec()]);
+        assert_eq!(app.restart.take(), Some(PathBuf::from(INSTALLED_AT)));
+        // With a tray, closing would otherwise only hide the window.
+        let sent = commands(&ctx, &mut app, now, close_request());
+        assert!(!sent.contains(&ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn waits_for_ringing_alarm_before_installing() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, source) = app_with_updater(FakeSource::offering("1.3.0"));
+        add_minute_timer(&mut app, now);
+        assert_eq!(check_for_update(&mut app), Status::Ready);
+
+        let sent = commands(&ctx, &mut app, later(now, 60), RawInput::default());
+
+        assert!(!sent.contains(&ViewportCommand::Close));
+        assert!(source.installed.lock().unwrap().is_empty());
+
+        app.on_alert(AlertAction::Stop, 5, later(now, 60));
+        let sent = commands(&ctx, &mut app, later(now, 61), RawInput::default());
+
+        assert!(sent.contains(&ViewportCommand::Close));
+        assert_eq!(source.installed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn waits_for_open_form_before_installing() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let (mut app, source) = app_with_updater(FakeSource::offering("1.3.0"));
+        app.editor = Some(Editor::new(now.utc, &app.zone));
+        assert_eq!(check_for_update(&mut app), Status::Ready);
+
+        // Closing the form asks for no frame of its own, so one is scheduled.
+        assert!(app.update(&ctx, now).is_some());
+        assert!(source.installed.lock().unwrap().is_empty());
+        assert!(app.editor.is_some());
+
+        app.editor = None;
+        let sent = commands(&ctx, &mut app, later(now, 1), RawInput::default());
+
+        assert!(sent.contains(&ViewportCommand::Close));
+        assert_eq!(source.installed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_install_keeps_running() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut broken = FakeSource::offering("1.3.0");
+        broken.broken_install = true;
+        let (mut app, _source) = app_with_updater(broken);
+        assert_eq!(check_for_update(&mut app), Status::Ready);
+
+        let sent = commands(&ctx, &mut app, now, RawInput::default());
+
+        assert!(!sent.contains(&ViewportCommand::Close));
+        assert_eq!(app.restart.take(), None);
+        assert_eq!(
+            app.update_status(),
+            Some(Status::Failed(UpdateError::Install))
+        );
+    }
+
+    #[test]
+    fn update_is_unavailable_without_updater() {
+        let mut plain = app();
+        plain.on_settings(SettingsAction::CheckUpdate);
+        assert_eq!(plain.update_status(), None);
+
+        let (able, _source) = app_with_updater(FakeSource::offering("1.2.0"));
+        assert_eq!(able.update_status(), Some(Status::Idle));
     }
 }
