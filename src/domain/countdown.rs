@@ -43,6 +43,9 @@ pub struct Countdown {
     target_utc: Timestamp,
     /// Time left while paused. The deadline and `target_utc` are stale then.
     paused: Option<Duration>,
+    /// A timer waiting to be started, with its whole duration to run. The
+    /// deadline and `target_utc` are stale then.
+    stopped: bool,
     finished: bool,
     /// The alarm for this expiry has already been stopped by the user.
     fired: bool,
@@ -64,6 +67,7 @@ impl Countdown {
             },
             target_utc: now.utc.checked_add(duration).unwrap_or(Timestamp::MAX),
             paused: None,
+            stopped: false,
             finished: false,
             fired: false,
             snoozed_until: None,
@@ -79,6 +83,7 @@ impl Countdown {
             kind: Kind::Date,
             target_utc,
             paused: None,
+            stopped: false,
             finished: false,
             fired: false,
             snoozed_until: None,
@@ -113,6 +118,7 @@ impl Countdown {
             kind,
             target_utc,
             paused: None,
+            stopped: false,
             finished: finished || left.is_zero(),
             fired: fired && finished,
             snoozed_until: None,
@@ -130,6 +136,16 @@ impl Countdown {
         });
         self.finished = false;
         self.fired = false;
+    }
+
+    /// Turns a restored timer into a stopped one. A date is left as it is.
+    pub fn restore_stopped(&mut self) {
+        if matches!(self.kind, Kind::Timer { .. }) {
+            self.stopped = true;
+            self.paused = None;
+            self.finished = false;
+            self.fired = false;
+        }
     }
 
     /// Restores a pending snooze. One already over leaves the alarm ringing.
@@ -283,6 +299,9 @@ impl Countdown {
         if let Some(left) = self.paused {
             return left;
         }
+        if let (true, Kind::Timer { duration, .. }) = (self.stopped, self.kind) {
+            return duration;
+        }
         match self.kind {
             Kind::Timer { deadline, .. } => deadline.saturating_duration_since(now.mono),
             Kind::Date => time_between(now.utc, self.target_utc),
@@ -293,10 +312,35 @@ impl Countdown {
         self.paused.is_some()
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Whether time is running out: not paused, stopped or expired.
+    pub fn is_counting(&self) -> bool {
+        !self.finished && !self.stopped && self.paused.is_none()
+    }
+
+    /// Takes a running, paused or snoozed timer back to its whole duration,
+    /// without counting. Returns `false` for anything else.
+    pub fn stop(&mut self) -> bool {
+        let active = !self.stopped && (!self.finished || self.snoozed_until.is_some());
+        if !matches!(self.kind, Kind::Timer { .. }) || !active {
+            return false;
+        }
+        self.stopped = true;
+        self.paused = None;
+        self.finished = false;
+        self.fired = false;
+        self.snoozed_until = None;
+        true
+    }
+
     /// Freezes a running timer. Returns `false` if there is none to freeze.
     pub fn pause(&mut self, now: Now) -> bool {
         let left = self.remaining(now);
-        let running = matches!(self.kind, Kind::Timer { .. }) && self.paused.is_none();
+        let running =
+            matches!(self.kind, Kind::Timer { .. }) && !self.stopped && self.paused.is_none();
         if !running || left.is_zero() {
             return false;
         }
@@ -330,6 +374,7 @@ impl Countdown {
             return false;
         }
         self.paused = None;
+        self.stopped = false;
         self.finished = false;
         self.fired = false;
         self.snoozed_until = None;
@@ -627,5 +672,79 @@ mod tests {
 
         assert!(timer.is_paused());
         assert_eq!(timer.remaining(start), huge);
+    }
+
+    #[test]
+    fn stop_returns_to_full_duration() {
+        let start = start();
+        let mut running = Countdown::timer(1, "Pasta".into(), MINUTE, start);
+        let mut paused = running.clone();
+        paused.pause(later(start, 10, 10));
+
+        for timer in [&mut running, &mut paused] {
+            assert!(timer.stop());
+
+            assert!(timer.is_stopped());
+            assert!(!timer.is_paused());
+            assert_eq!(timer.remaining(later(start, 500, 500)), MINUTE);
+            assert!(!timer.stop(), "already stopped");
+            assert!(!timer.pause(start));
+            assert!(!timer.resume(start));
+        }
+    }
+
+    #[test]
+    fn stop_cancels_a_snooze() {
+        let start = start();
+        let mut timer = expired_timer(start);
+        timer.snooze(later(start, 60, 60), MINUTE);
+
+        assert!(timer.stop());
+
+        assert_eq!(timer.snoozed_until(), None);
+        assert!(!timer.is_finished());
+        assert!(!timer.poll_expired(later(start, 600, 600)));
+        assert!(!timer.is_ringing());
+    }
+
+    #[test]
+    fn stopped_timer_never_expires() {
+        let start = start();
+        let mut timer = Countdown::timer(1, "Pasta".into(), MINUTE, start);
+        timer.stop();
+
+        assert!(!timer.poll_expired(later(start, 3_600, 3_600)));
+
+        assert!(!timer.is_finished());
+        assert!(!timer.is_ringing());
+    }
+
+    #[test]
+    fn stop_ignores_dates_and_finished() {
+        let start = start();
+        let mut date = Countdown::date(1, "Viaje".into(), start.utc + MINUTE);
+        let mut ringing = expired_timer(start);
+        let mut dismissed = expired_timer(start);
+        dismissed.dismiss(start, &TimeZone::UTC);
+
+        assert!(!date.stop());
+        assert!(!ringing.stop());
+        assert!(!dismissed.stop());
+        assert!(ringing.is_ringing());
+    }
+
+    #[test]
+    fn restart_starts_a_stopped_timer() {
+        let start = start();
+        let mut timer = Countdown::timer(1, "Pasta".into(), MINUTE, start);
+        timer.stop();
+
+        assert!(timer.restart(later(start, 100, 100)));
+
+        assert!(!timer.is_stopped());
+        assert_eq!(
+            timer.remaining(later(start, 120, 120)),
+            Duration::from_secs(40)
+        );
     }
 }

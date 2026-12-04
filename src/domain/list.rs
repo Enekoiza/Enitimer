@@ -125,6 +125,10 @@ impl Countdowns {
         self.get_mut(id).is_some_and(|item| item.restart(now))
     }
 
+    pub fn stop(&mut self, id: u64) -> bool {
+        self.get_mut(id).is_some_and(Countdown::stop)
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         let before = self.items.len();
         self.items.retain(|item| item.id() != id);
@@ -169,11 +173,7 @@ impl Countdowns {
     }
 
     pub fn next_deadlines(&self) -> Deadlines {
-        let pending = || {
-            self.items
-                .iter()
-                .filter(|item| !item.is_finished() && !item.is_paused())
-        };
+        let pending = || self.items.iter().filter(|item| item.is_counting());
 
         Deadlines {
             mono: pending()
@@ -783,5 +783,18 @@ mod tests {
         let countdown = list.get(1).unwrap();
         assert!(countdown.is_finished() && countdown.is_fired());
         assert!(list.ringing().is_empty());
+    }
+
+    #[test]
+    fn stopped_has_no_deadline() {
+        let start = start();
+        let mut list = Countdowns::default();
+        let id = list.add(timer("Pasta", 60), start);
+
+        assert!(list.stop(id));
+
+        assert_eq!(list.next_deadlines(), Deadlines::default());
+        assert!(list.poll_expired(later(start, 3_600)).is_empty());
+        assert!(!list.stop(99), "unknown id");
     }
 }

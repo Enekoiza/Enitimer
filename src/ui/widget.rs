@@ -65,7 +65,9 @@ fn row(ui: &mut egui::Ui, countdown: &Countdown, now: Now) {
     let size = vec2(ui.available_width(), WIDGET_ROW);
     ui.allocate_ui(size, |ui| {
         ui.set_min_size(size);
-        let name = if countdown.is_paused() {
+        let name = if countdown.is_stopped() {
+            format!("{} · parado", countdown.name())
+        } else if countdown.is_paused() {
             format!("{} · en pausa", countdown.name())
         } else {
             countdown.name().to_owned()

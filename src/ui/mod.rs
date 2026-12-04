@@ -25,7 +25,7 @@ fn remaining_text(ui: &egui::Ui, countdown: &Countdown, now: Now) -> RichText {
         RichText::new("Pospuesta").color(ui.visuals().weak_text_color())
     } else if countdown.is_finished() {
         RichText::new("¡Tiempo!").color(ui.visuals().error_fg_color)
-    } else if countdown.is_paused() {
+    } else if countdown.is_paused() || countdown.is_stopped() {
         RichText::new(format_remaining(remaining)).color(ui.visuals().weak_text_color())
     } else if remaining < ABOUT_TO_EXPIRE {
         RichText::new(format_remaining(remaining)).color(ui.visuals().warn_fg_color)

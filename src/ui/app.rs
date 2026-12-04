@@ -38,6 +38,7 @@ const RESHAPE_GRACE: Duration = Duration::from_millis(500);
 enum Action {
     Pause(u64),
     Resume(u64),
+    Stop(u64),
     Restart(u64),
     Edit(u64),
     Delete(u64),
@@ -398,7 +399,7 @@ impl App {
             .countdowns()
             .items()
             .iter()
-            .filter(|countdown| !countdown.is_finished() && !countdown.is_paused())
+            .filter(|countdown| countdown.is_counting())
             .map(|countdown| until_next_second(countdown.remaining(now)))
             .min()
     }
@@ -483,6 +484,7 @@ impl App {
         match action {
             Some(Action::Pause(id)) => self.state.pause(id, now),
             Some(Action::Resume(id)) => self.state.resume(id, now),
+            Some(Action::Stop(id)) => self.state.stop(id),
             Some(Action::Restart(id)) => self.state.restart(id, now),
             Some(Action::Edit(id)) => {
                 self.editor = self
@@ -703,19 +705,51 @@ fn row(ui: &mut egui::Ui, countdown: &Countdown, now: Now, action: &mut Option<A
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerButton {
+    Pause,
+    Resume,
+    /// Runs a stopped timer.
+    Start,
+    Stop,
+    Restart,
+}
+
+/// The buttons a timer offers in its current state.
+fn timer_buttons(countdown: &Countdown) -> &'static [TimerButton] {
+    use TimerButton::{Pause, Restart, Resume, Start, Stop};
+
+    if countdown.is_stopped() {
+        &[Start]
+    } else if countdown.is_paused() {
+        &[Resume, Stop, Restart]
+    } else if countdown.snoozed_until().is_some() {
+        &[Stop, Restart]
+    } else if countdown.is_finished() {
+        &[Restart]
+    } else {
+        &[Pause, Stop, Restart]
+    }
+}
+
 fn timer_controls(ui: &mut egui::Ui, countdown: &Countdown, action: &mut Option<Action>) {
+    let id = countdown.id();
     ui.horizontal(|ui| {
-        if countdown.is_paused() {
-            if ui.button("Reanudar").clicked() {
-                *action = Some(Action::Resume(countdown.id()));
+        for &button in timer_buttons(countdown) {
+            let (label, chosen) = match button {
+                TimerButton::Pause => ("Pausar", Action::Pause(id)),
+                TimerButton::Resume => ("Reanudar", Action::Resume(id)),
+                TimerButton::Start => ("Iniciar", Action::Restart(id)),
+                TimerButton::Stop => ("Parar", Action::Stop(id)),
+                TimerButton::Restart => ("Reiniciar", Action::Restart(id)),
+            };
+            if ui.button(label).clicked() {
+                *action = Some(chosen);
             }
-        } else if !countdown.is_finished() && ui.button("Pausar").clicked() {
-            *action = Some(Action::Pause(countdown.id()));
         }
-        if ui.button("Reiniciar").clicked() {
-            *action = Some(Action::Restart(countdown.id()));
-        }
-        if countdown.is_paused() {
+        if countdown.is_stopped() {
+            ui.weak("Parado");
+        } else if countdown.is_paused() {
             ui.weak("En pausa");
         }
     });
@@ -1538,5 +1572,29 @@ mod tests {
 
         let (able, _source) = app_with_updater(FakeSource::offering("1.2.0"));
         assert_eq!(able.update_status(), Some(Status::Idle));
+    }
+
+    #[test]
+    fn buttons_match_the_timer_state() {
+        use TimerButton::{Pause, Restart, Resume, Start, Stop};
+
+        let now = Now::read();
+        let minute = Duration::from_secs(60);
+        let running = Countdown::timer(1, "Pasta".into(), minute, now);
+        let mut paused = running.clone();
+        paused.pause(now);
+        let mut stopped = running.clone();
+        stopped.stop();
+        let mut finished = running.clone();
+        finished.poll_expired(later(now, 60));
+        let mut snoozed = finished.clone();
+        snoozed.snooze(later(now, 60), minute);
+        finished.dismiss(later(now, 60), &TimeZone::UTC);
+
+        assert_eq!(timer_buttons(&running), [Pause, Stop, Restart]);
+        assert_eq!(timer_buttons(&paused), [Resume, Stop, Restart]);
+        assert_eq!(timer_buttons(&snoozed), [Stop, Restart]);
+        assert_eq!(timer_buttons(&stopped), [Start]);
+        assert_eq!(timer_buttons(&finished), [Restart]);
     }
 }

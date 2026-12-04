@@ -132,6 +132,12 @@ impl AppState {
         }
     }
 
+    pub fn stop(&mut self, id: u64) {
+        if self.countdowns.stop(id) {
+            self.save();
+        }
+    }
+
     /// Kept in memory; written with the next change, such as snoozing.
     pub fn set_snooze_minutes(&mut self, minutes: SnoozeMinutes) {
         self.window.snooze = minutes;
@@ -450,5 +456,28 @@ mod tests {
             countdown.target_utc(),
             expired.utc + Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn stop_is_saved() {
+        let dir = TempDir::new("stop-is-saved");
+        let now = Now {
+            mono: Instant::now(),
+            utc: "2026-01-01T10:00:00Z".parse().unwrap(),
+        };
+        let mut state = AppState::load(Some(dir.file()), now);
+        let draft = Draft::Timer {
+            name: "Pasta".into(),
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+            repeat: Repeat::Never,
+        };
+        state.create(&draft, now, &TimeZone::UTC).unwrap();
+
+        state.stop(1);
+
+        let reloaded = AppState::load(Some(dir.file()), now);
+        assert!(reloaded.countdowns().get(1).unwrap().is_stopped());
     }
 }
