@@ -74,7 +74,7 @@ impl Editor {
                 editor.seconds = (total % 60) as u32;
             }
             Kind::Date => {
-                let local = zone.to_datetime(countdown.target_utc());
+                let local = countdown.written_local(zone);
                 editor.is_date = true;
                 editor.year = local.year();
                 editor.month = local.month();
@@ -120,6 +120,7 @@ mod tests {
 
     use super::*;
     use crate::domain::countdown::Now;
+    use crate::domain::list::Countdowns;
 
     #[test]
     fn prefills_from_countdown() {
@@ -181,5 +182,96 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn prefills_a_skipped_time_as_written() {
+        let at = |utc: &str| Now {
+            mono: Instant::now(),
+            utc: utc.parse().unwrap(),
+        };
+        let madrid = TimeZone::get("Europe/Madrid").unwrap();
+        let now = at("2026-03-27T10:00:00Z");
+        // 02:30 does not exist in Madrid on 29 March 2026.
+        let typed = Draft::Date {
+            name: "Basura".into(),
+            year: 2026,
+            month: 3,
+            day: 29,
+            hour: 2,
+            minute: 30,
+            repeat: Repeat::Daily,
+        };
+        let mut list = Countdowns::default();
+        let id = list.add(typed.validate(now.utc, &madrid, None).unwrap(), now);
+
+        let mut editor = Editor::edit(list.get(id).unwrap(), &madrid);
+        assert_eq!(editor.draft(), typed);
+
+        editor.name = "Reciclaje".into();
+        let keep = Some(list.get(id).unwrap().target_utc());
+        let spec = editor.draft().validate(now.utc, &madrid, keep).unwrap();
+        list.edit(id, spec, now, &madrid);
+        let rang = at("2026-03-29T01:30:01Z");
+        list.poll_expired(rang);
+        assert!(list.dismiss_ringing(rang, &madrid));
+
+        let countdown = list.get(id).unwrap();
+        assert_eq!(countdown.target_utc(), at("2026-03-30T00:30:00Z").utc);
+        assert_eq!(
+            Editor::edit(countdown, &madrid).draft(),
+            Draft::Date {
+                name: "Reciclaje".into(),
+                year: 2026,
+                month: 3,
+                day: 30,
+                hour: 2,
+                minute: 30,
+                repeat: Repeat::Daily,
+            }
+        );
+    }
+
+    #[test]
+    fn switching_a_skipped_series_to_weekly_keeps_its_time() {
+        let at = |utc: &str| Now {
+            mono: Instant::now(),
+            utc: utc.parse().unwrap(),
+        };
+        let madrid = TimeZone::get("Europe/Madrid").unwrap();
+        let now = at("2026-03-27T10:00:00Z");
+        let typed = Draft::Date {
+            name: "Basura".into(),
+            year: 2026,
+            month: 3,
+            day: 28,
+            hour: 2,
+            minute: 30,
+            repeat: Repeat::Daily,
+        };
+        let mut list = Countdowns::default();
+        let id = list.add(typed.validate(now.utc, &madrid, None).unwrap(), now);
+        let rang = at("2026-03-28T01:30:01Z");
+        list.poll_expired(rang);
+        assert!(list.dismiss_ringing(rang, &madrid));
+        let target = list.get(id).unwrap().target_utc();
+        assert_eq!(target, at("2026-03-29T01:30:00Z").utc);
+
+        // 02:30 does not exist in Madrid on 29 March 2026.
+        let mut editor = Editor::edit(list.get(id).unwrap(), &madrid);
+        assert_eq!((editor.day, editor.hour, editor.minute), (29, 2, 30));
+
+        editor.date_repeat = Repeat::Weekly;
+        let spec = editor
+            .draft()
+            .validate(now.utc, &madrid, Some(target))
+            .unwrap();
+        list.edit(id, spec, now, &madrid);
+        let rang = at("2026-03-29T01:30:01Z");
+        list.poll_expired(rang);
+        assert!(list.dismiss_ringing(rang, &madrid));
+
+        let countdown = list.get(id).unwrap();
+        assert_eq!(countdown.target_utc(), at("2026-04-05T00:30:00Z").utc);
     }
 }

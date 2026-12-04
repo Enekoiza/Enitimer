@@ -192,6 +192,21 @@ impl Countdown {
         self.anchor = Some(anchor);
     }
 
+    /// Counts a repeating date from `written`, the local time typed for its
+    /// current target when a clock change skips it. `None` counts it from the target.
+    pub fn count_from(&mut self, written: Option<DateTime>) {
+        self.anchor = written.filter(|_| self.repeat.period_days().is_some());
+    }
+
+    /// The local date and time the current target was typed as: the series time
+    /// when a clock change skips it, or else the time the target is reached.
+    pub fn written_local(&self, zone: &TimeZone) -> DateTime {
+        self.anchor
+            .and_then(|anchor| repeat::local_occurrence(anchor.time(), self.target_utc, zone))
+            .filter(|&written| zone.to_timestamp(written).ok() == Some(self.target_utc))
+            .unwrap_or_else(|| zone.to_datetime(self.target_utc))
+    }
+
     pub fn kind(&self) -> Kind {
         self.kind
     }

@@ -83,15 +83,19 @@ impl Draft {
                 minute,
                 repeat,
             } => {
-                let target = DateTime::new(year, month, day, hour, minute, 0, 0)
-                    .and_then(|local| zone.to_timestamp(local))
+                let local = DateTime::new(year, month, day, hour, minute, 0, 0)
                     .map_err(|_| DraftError::InvalidDate)?;
+                let target = zone
+                    .to_timestamp(local)
+                    .map_err(|_| DraftError::InvalidDate)?;
+                let written = (zone.to_datetime(target) != local).then_some(local);
                 if target <= now && keep != Some(target) {
                     return Err(DraftError::PastDate);
                 }
                 Ok(Spec::Date {
                     name: name_or(name, "Cuenta atrás"),
                     target,
+                    written,
                     repeat,
                 })
             }
@@ -204,6 +208,34 @@ mod tests {
                 repeat: Repeat::Never,
                 name: "Viaje".into(),
                 target: "2027-06-15T10:00:00Z".parse().unwrap(),
+                written: None,
+            })
+        );
+    }
+
+    #[test]
+    fn keeps_a_skipped_time_as_written() {
+        let madrid = TimeZone::get("Europe/Madrid").unwrap();
+        // 02:30 does not exist in Madrid on 29 March 2026.
+        let draft = Draft::Date {
+            name: "Basura".into(),
+            year: 2026,
+            month: 3,
+            day: 29,
+            hour: 2,
+            minute: 30,
+            repeat: Repeat::Daily,
+        };
+
+        let spec = draft.validate(now(), &madrid, None);
+
+        assert_eq!(
+            spec,
+            Ok(Spec::Date {
+                name: "Basura".into(),
+                target: "2026-03-29T01:30:00Z".parse().unwrap(),
+                written: Some(jiff::civil::date(2026, 3, 29).at(2, 30, 0, 0)),
+                repeat: Repeat::Daily,
             })
         );
     }

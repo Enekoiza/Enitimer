@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
+use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 
 use super::countdown::{Countdown, Kind, Now};
@@ -19,6 +20,10 @@ pub enum Spec {
     Date {
         name: String,
         target: Timestamp,
+        /// The local date and time typed, when a clock change skips it and
+        /// `target` is therefore reached later. `None` when `target` is reached at
+        /// the time typed.
+        written: Option<DateTime>,
         repeat: Repeat,
     },
 }
@@ -62,8 +67,10 @@ impl Countdowns {
     }
 
     /// Applies `spec`, starting the countdown again only if its duration or date
-    /// changes. A stopped date that now repeats moves to its next occurrence; a
-    /// stopped timer waits for the user to restart it.
+    /// changes. The same instant typed as another local time, which only a clock
+    /// change allows, makes a repeating date count from the time typed. A stopped
+    /// date that now repeats moves to its next occurrence; a stopped timer waits
+    /// for the user to restart it.
     pub fn edit(&mut self, id: u64, spec: Spec, now: Now, zone: &TimeZone) -> bool {
         let Some(item) = self.get_mut(id) else {
             return false;
@@ -85,11 +92,20 @@ impl Countdowns {
                 Spec::Date {
                     name,
                     target,
+                    written,
                     repeat,
                 },
             ) if item.target_utc() == target => {
                 item.rename(name);
-                item.change_repeat(repeat, zone);
+                let local = written.unwrap_or_else(|| zone.to_datetime(target));
+                if item.written_local(zone) == local {
+                    item.change_repeat(repeat, zone);
+                } else {
+                    // The same instant typed as another local time, which only a clock
+                    // change allows: the series is now counted from the time typed.
+                    item.set_repeat(repeat);
+                    item.count_from(written);
+                }
                 item.rearm(now, zone);
             }
             (_, spec) => *item = build(id, spec, now),
@@ -176,19 +192,21 @@ impl Countdowns {
 }
 
 fn build(id: u64, spec: Spec, now: Now) -> Countdown {
-    let (mut countdown, repeat) = match spec {
+    let (mut countdown, repeat, written) = match spec {
         Spec::Timer {
             name,
             duration,
             repeat,
-        } => (Countdown::timer(id, name, duration, now), repeat),
+        } => (Countdown::timer(id, name, duration, now), repeat, None),
         Spec::Date {
             name,
             target,
+            written,
             repeat,
-        } => (Countdown::date(id, name, target), repeat),
+        } => (Countdown::date(id, name, target), repeat, written),
     };
     countdown.set_repeat(repeat);
+    countdown.count_from(written);
     countdown
 }
 
@@ -232,6 +250,7 @@ mod tests {
                 repeat: Repeat::Never,
                 name: "soon".into(),
                 target: start.utc + Duration::from_secs(30),
+                written: None,
             },
             start,
         );
@@ -311,6 +330,7 @@ mod tests {
                 repeat: Repeat::Never,
                 name: "date".into(),
                 target: start.utc + Duration::from_secs(120),
+                written: None,
             },
             start,
         );
@@ -457,6 +477,7 @@ mod tests {
         Spec::Date {
             name: "Basura".into(),
             target: target.parse().unwrap(),
+            written: None,
             repeat,
         }
     }
@@ -551,9 +572,10 @@ mod tests {
         ring_and_stop(&mut list, at("2026-03-28T01:30:01Z"));
         assert_eq!(target(&list), "2026-03-29T01:30:00Z");
 
+        // The editor shows the series time, 02:30, and only the repeat changes.
         list.edit(
             1,
-            date("2026-03-29T01:30:00Z", Repeat::Weekly),
+            skipped(Repeat::Weekly),
             at("2026-03-28T12:00:00Z"),
             &zone(),
         );
@@ -668,5 +690,98 @@ mod tests {
 
         let countdown = list.get(1).unwrap();
         assert!(countdown.is_finished() && countdown.is_fired());
+    }
+
+    /// 02:30 in Madrid on 29 March 2026, which the clocks skip.
+    fn skipped(repeat: Repeat) -> Spec {
+        Spec::Date {
+            name: "Basura".into(),
+            target: "2026-03-29T01:30:00Z".parse().unwrap(),
+            written: Some(jiff::civil::date(2026, 3, 29).at(2, 30, 0, 0)),
+            repeat,
+        }
+    }
+
+    #[test]
+    fn skipped_time_at_creation_does_not_drift() {
+        for (repeat, next) in [
+            (Repeat::Daily, "2026-03-30T00:30:00Z"),
+            (Repeat::Weekly, "2026-04-05T00:30:00Z"),
+        ] {
+            let mut list = Countdowns::default();
+            list.add(skipped(repeat), at("2026-03-27T10:00:00Z"));
+
+            ring_and_stop(&mut list, at("2026-03-29T01:30:01Z"));
+
+            assert_eq!(target(&list), next, "02:30 again");
+        }
+    }
+
+    #[test]
+    fn renaming_keeps_a_skipped_time() {
+        let mut list = Countdowns::default();
+        list.add(skipped(Repeat::Daily), at("2026-03-27T10:00:00Z"));
+
+        let mut renamed = skipped(Repeat::Daily);
+        if let Spec::Date { name, .. } = &mut renamed {
+            *name = "Reciclaje".into();
+        }
+        list.edit(1, renamed, at("2026-03-28T12:00:00Z"), &zone());
+        ring_and_stop(&mut list, at("2026-03-29T01:30:01Z"));
+
+        assert_eq!(list.get(1).unwrap().name(), "Reciclaje");
+        assert_eq!(target(&list), "2026-03-30T00:30:00Z");
+    }
+
+    #[test]
+    fn typing_the_shifted_time_counts_from_it() {
+        let mut list = Countdowns::default();
+        list.add(skipped(Repeat::Daily), at("2026-03-27T10:00:00Z"));
+
+        // The same instant, typed as 03:30.
+        list.edit(
+            1,
+            date("2026-03-29T01:30:00Z", Repeat::Daily),
+            at("2026-03-28T12:00:00Z"),
+            &zone(),
+        );
+        ring_and_stop(&mut list, at("2026-03-29T01:30:01Z"));
+
+        assert_eq!(target(&list), "2026-03-30T01:30:00Z", "03:30");
+    }
+
+    #[test]
+    fn editing_a_series_to_a_skipped_time_keeps_it() {
+        let mut list = Countdowns::default();
+        let created = at("2026-03-27T10:00:00Z");
+        list.add(date("2026-03-28T07:00:00Z", Repeat::Daily), created);
+
+        list.edit(
+            1,
+            skipped(Repeat::Daily),
+            at("2026-03-27T12:00:00Z"),
+            &zone(),
+        );
+        ring_and_stop(&mut list, at("2026-03-29T01:30:01Z"));
+
+        assert_eq!(target(&list), "2026-03-30T00:30:00Z");
+    }
+
+    #[test]
+    fn retyping_a_stopped_date_keeps_it_stopped() {
+        let mut list = Countdowns::default();
+        list.add(skipped(Repeat::Never), at("2026-03-27T10:00:00Z"));
+        ring_and_stop(&mut list, at("2026-03-29T01:30:01Z"));
+
+        list.edit(
+            1,
+            date("2026-03-29T01:30:00Z", Repeat::Never),
+            at("2026-03-30T10:00:00Z"),
+            &zone(),
+        );
+
+        let countdown = list.get(1).unwrap();
+        assert!(countdown.is_finished() && countdown.is_fired());
+        assert!(list.ringing().is_empty());
     }
 }

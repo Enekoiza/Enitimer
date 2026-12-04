@@ -406,6 +406,7 @@ pub mod tests {
                 repeat: Repeat::Never,
                 name: "Viaje".into(),
                 target: now.utc + Duration::from_secs(86_400),
+                written: None,
             },
             now,
         );
@@ -857,6 +858,7 @@ pub mod tests {
             Spec::Date {
                 name: "Basura".into(),
                 target: now.utc + Duration::from_secs(60),
+                written: None,
                 repeat: Repeat::Weekly,
             },
             now,
@@ -900,6 +902,7 @@ pub mod tests {
             Spec::Date {
                 name: "Basura".into(),
                 target: now.utc + Duration::from_secs(60),
+                written: None,
                 repeat: Repeat::Daily,
             },
             now,
@@ -918,5 +921,29 @@ pub mod tests {
             loaded.get(1).unwrap().target_utc(),
             now.utc + Duration::from_secs(4 * 86_400 + 60)
         );
+    }
+
+    #[test]
+    fn skipped_time_anchor_round_trips() {
+        let dir = TempDir::new("skipped-anchor");
+        let storage = Storage::new(dir.file());
+        let now = start();
+        // 02:30 does not exist in Madrid on 29 March 2026.
+        let written = jiff::civil::date(2026, 3, 29).at(2, 30, 0, 0);
+        let mut list = Countdowns::default();
+        list.add(
+            Spec::Date {
+                name: "Basura".into(),
+                target: "2026-03-29T01:30:00Z".parse().unwrap(),
+                written: Some(written),
+                repeat: Repeat::Daily,
+            },
+            now,
+        );
+
+        storage.save(&list, &Preferences::default()).unwrap();
+        let loaded = storage.load(now).countdowns;
+
+        assert_eq!(loaded.get(1).unwrap().anchor(), Some(written));
     }
 }
