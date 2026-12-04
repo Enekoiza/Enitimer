@@ -1,9 +1,13 @@
 //! Starting the app when the user signs in to Windows.
 
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
+
+use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
 use super::registry;
+use super::wide;
 
 /// Passed to the copy Windows starts, so that it keeps out of the way.
 pub const FLAG: &str = "--autostart";
@@ -90,21 +94,33 @@ fn registered_exe(stored: &str) -> Option<&Path> {
     (rest == format!(" {FLAG}") && exe.is_absolute()).then_some(exe)
 }
 
-/// Known to be missing. Unknown counts as present, so an unreachable drive or a
-/// permission error never hands the entry over.
+/// Known to be missing. Unknown counts as present, so an unreachable drive, a
+/// network path or a permission error never hands the entry over.
 fn is_gone(exe: &Path) -> bool {
     // An unplugged drive reads as "not found", so the root has to be there.
-    let root_exists = exe
-        .ancestors()
-        .last()
-        .is_some_and(|root| matches!(root.try_exists(), Ok(true)));
-    root_exists && matches!(exe.try_exists(), Ok(false))
+    local_root(exe).is_some_and(|root| matches!(root.try_exists(), Ok(true)))
+        && matches!(exe.try_exists(), Ok(false))
+}
+
+/// The root of the drive letter `exe` is on, unless it is a network drive.
+/// A share can take as long as the network timeout to answer, and this runs
+/// before the window is shown.
+fn local_root(exe: &Path) -> Option<PathBuf> {
+    let Some(Component::Prefix(prefix)) = exe.components().next() else {
+        return None;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return None;
+    };
+    let root = format!("{}:\\", char::from(letter));
+    // SAFETY: the path is NUL-terminated and outlives the call.
+    let kind = unsafe { GetDriveTypeW(wide(&root).as_ptr()) };
+    (kind != DRIVE_REMOTE).then(|| PathBuf::from(root))
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
 
     use super::*;
 
@@ -227,6 +243,34 @@ mod tests {
 
         assert_eq!(key.stored(), before);
         assert_ne!(key.stored(), Some(COMMAND.to_owned()));
+    }
+
+    #[test]
+    fn local_drive_has_a_root() {
+        assert_eq!(local_root(Path::new(EXE)), Some(PathBuf::from(r"C:\")));
+    }
+
+    #[test]
+    fn network_paths_are_never_known_gone() {
+        let paths = [
+            r"\\enitimer.invalid\share\enitimer.exe",
+            r"\\?\UNC\enitimer.invalid\share\enitimer.exe",
+        ];
+
+        for path in paths {
+            assert!(!is_gone(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn network_entry_is_left_alone() {
+        let key = TestKey::new("network");
+        let value = r#""\\enitimer.invalid\share\enitimer.exe" --autostart"#;
+        registry::set_string(&key.0, "EniTimer", value).unwrap();
+
+        key.run_key(EXE).refresh();
+
+        assert_eq!(key.stored().as_deref(), Some(value));
     }
 
     #[test]

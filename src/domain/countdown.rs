@@ -155,8 +155,9 @@ impl Countdown {
         self.repeat
     }
 
-    /// A repetition that does not fit the kind means none. A new one is counted
-    /// from the current target.
+    /// Sets the repetition of a countdown just built or restored. A repetition
+    /// that does not fit the kind means none. A new one is counted from the
+    /// current target.
     pub fn set_repeat(&mut self, repeat: Repeat) {
         let fits = match self.kind {
             Kind::Timer { .. } => repeat == Repeat::Restart,
@@ -166,6 +167,20 @@ impl Countdown {
         if repeat != self.repeat {
             self.repeat = repeat;
             self.anchor = None;
+        }
+    }
+
+    /// Changes the repetition of an existing countdown. Moving between daily and
+    /// weekly keeps the local time the series is counted from, so a time moved
+    /// by a clock change does not become the new one, but on the day of the
+    /// current target, which a weekly series then keeps to.
+    pub fn change_repeat(&mut self, repeat: Repeat, zone: &TimeZone) {
+        let was_dated = self.repeat.period_days().is_some();
+        let anchor = self.anchor;
+        self.set_repeat(repeat);
+        if was_dated && self.repeat.period_days().is_some() && self.anchor.is_none() {
+            self.anchor = anchor
+                .and_then(|anchor| repeat::local_occurrence(anchor.time(), self.target_utc, zone));
         }
     }
 

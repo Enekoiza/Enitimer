@@ -1,6 +1,7 @@
 //! How a countdown starts again once its alarm is stopped.
 
 use jiff::civil::DateTime;
+use jiff::civil::Time;
 use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp};
 
@@ -46,4 +47,50 @@ pub fn next_occurrence(
         let local = anchor.checked_add(days).ok()?;
         zone.to_timestamp(local).ok().filter(|&at| at > after)
     })
+}
+
+/// The local date and time, written as `time`, of the occurrence reached at
+/// `target`. A time skipped by a clock change is reached later than written,
+/// never earlier, so the written date is that day or the one before.
+pub fn local_occurrence(time: Time, target: Timestamp, zone: &TimeZone) -> Option<DateTime> {
+    let reached = zone.to_datetime(target);
+    let written = reached.date().to_datetime(time);
+    if written > reached {
+        written.yesterday().ok()
+    } else {
+        Some(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::civil::{date, time};
+
+    use super::*;
+
+    fn occurrence(at: Time, target: &str, zone: &str) -> Option<DateTime> {
+        let zone = TimeZone::get(zone).unwrap();
+        local_occurrence(at, target.parse().unwrap(), &zone)
+    }
+
+    #[test]
+    fn skipped_time_is_written_as_asked() {
+        let local = occurrence(time(2, 30, 0, 0), "2026-03-29T01:30:00Z", "Europe/Madrid");
+
+        assert_eq!(local, Some(date(2026, 3, 29).at(2, 30, 0, 0)));
+    }
+
+    #[test]
+    fn time_reached_as_written_keeps_its_day() {
+        let local = occurrence(time(20, 0, 0, 0), "2026-01-03T20:00:00Z", "UTC");
+
+        assert_eq!(local, Some(date(2026, 1, 3).at(20, 0, 0, 0)));
+    }
+
+    #[test]
+    fn time_reached_after_midnight_belongs_to_the_day_before() {
+        let local = occurrence(time(23, 30, 0, 0), "2026-01-04T00:30:00Z", "UTC");
+
+        assert_eq!(local, Some(date(2026, 1, 3).at(23, 30, 0, 0)));
+    }
 }

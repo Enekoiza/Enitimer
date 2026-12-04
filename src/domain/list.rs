@@ -89,7 +89,7 @@ impl Countdowns {
                 },
             ) if item.target_utc() == target => {
                 item.rename(name);
-                item.set_repeat(repeat);
+                item.change_repeat(repeat, zone);
                 item.rearm(now, zone);
             }
             (_, spec) => *item = build(id, spec, now),
@@ -541,6 +541,45 @@ mod tests {
 
         ring_and_stop(&mut list, at("2026-03-29T01:30:01Z"));
         assert_eq!(target(&list), "2026-03-30T00:30:00Z", "02:30 again");
+    }
+
+    #[test]
+    fn switching_daily_to_weekly_keeps_a_skipped_time() {
+        let mut list = Countdowns::default();
+        let created = at("2026-03-27T10:00:00Z");
+        list.add(date("2026-03-28T01:30:00Z", Repeat::Daily), created);
+        ring_and_stop(&mut list, at("2026-03-28T01:30:01Z"));
+        assert_eq!(target(&list), "2026-03-29T01:30:00Z");
+
+        list.edit(
+            1,
+            date("2026-03-29T01:30:00Z", Repeat::Weekly),
+            at("2026-03-28T12:00:00Z"),
+            &zone(),
+        );
+        ring_and_stop(&mut list, at("2026-03-29T01:30:01Z"));
+
+        assert_eq!(target(&list), "2026-04-05T00:30:00Z", "02:30 a week later");
+    }
+
+    #[test]
+    fn switching_to_weekly_follows_the_current_day() {
+        let mut list = Countdowns::default();
+        let created = at("2026-01-01T10:00:00Z");
+        list.add(date("2026-01-01T20:00:00Z", Repeat::Daily), created);
+        ring_and_stop(&mut list, at("2026-01-01T20:00:01Z"));
+        ring_and_stop(&mut list, at("2026-01-02T20:00:01Z"));
+        assert_eq!(target(&list), "2026-01-03T20:00:00Z");
+
+        list.edit(
+            1,
+            date("2026-01-03T20:00:00Z", Repeat::Weekly),
+            at("2026-01-03T10:00:00Z"),
+            &zone(),
+        );
+        ring_and_stop(&mut list, at("2026-01-03T20:00:01Z"));
+
+        assert_eq!(target(&list), "2026-01-10T20:00:00Z");
     }
 
     #[test]
