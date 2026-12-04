@@ -61,7 +61,9 @@ impl Countdowns {
         self.last_id
     }
 
-    /// Applies `spec`, starting the countdown again only if its duration or date changes.
+    /// Applies `spec`, starting the countdown again only if its duration or date
+    /// changes. A stopped date that now repeats moves to its next occurrence; a
+    /// stopped timer waits for the user to restart it.
     pub fn edit(&mut self, id: u64, spec: Spec, now: Now, zone: &TimeZone) -> bool {
         let Some(item) = self.get_mut(id) else {
             return false;
@@ -77,7 +79,6 @@ impl Countdowns {
             ) if old == duration => {
                 item.rename(name);
                 item.set_repeat(repeat);
-                item.rearm(now, zone);
             }
             (
                 Kind::Date,
@@ -589,6 +590,33 @@ mod tests {
 
         assert_eq!(target(&list), "2026-01-03T20:00:00Z");
         assert!(!list.get(1).unwrap().is_finished());
+    }
+
+    #[test]
+    fn enabling_repeat_on_stopped_timer_keeps_it_stopped() {
+        let start = start();
+        let mut list = Countdowns::default();
+        list.add(timer("Pomodoro", 60), start);
+        ring_and_stop(&mut list, later(start, 60));
+
+        let edited = later(start, 90);
+        list.edit(1, repeating_timer(60), edited, &zone());
+
+        let countdown = list.get(1).unwrap();
+        assert_eq!(countdown.repeat(), Repeat::Restart);
+        assert!(countdown.is_finished() && countdown.is_fired());
+        assert_eq!(countdown.remaining(edited), Duration::ZERO);
+        assert_eq!(list.next_deadlines().mono, None);
+
+        list.restart(1, later(start, 100));
+        ring_and_stop(&mut list, later(start, 160));
+
+        let countdown = list.get(1).unwrap();
+        assert!(!countdown.is_finished());
+        assert_eq!(
+            countdown.remaining(later(start, 160)),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]

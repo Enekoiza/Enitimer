@@ -28,10 +28,9 @@ fn main() -> eframe::Result {
         return Ok(());
     };
 
-    // A development build must not take over the entry.
-    if !cfg!(debug_assertions)
-        && let Some(run_key) = platform::RunKey::current()
-    {
+    // A portable copy may have been moved since the entry was written.
+    // Development builds get no key.
+    if let Some(run_key) = platform::RunKey::current() {
         run_key.refresh();
     }
 

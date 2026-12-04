@@ -8,6 +8,8 @@ use super::registry;
 /// Passed to the copy Windows starts, so that it keeps out of the way.
 pub const FLAG: &str = "--autostart";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APPROVED_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const VALUE: &str = "EniTimer";
 
 /// Whether Windows starts the app at sign-in.
@@ -16,23 +18,30 @@ pub trait Autostart {
     fn set(&mut self, enabled: bool) -> io::Result<()>;
 }
 
-/// The user's `Run` key, which is the only record of the setting.
+/// The user's `Run` key, and the switch Task Manager keeps for it.
 pub struct RunKey {
     key: String,
+    /// Where Task Manager records that the user turned the entry off.
+    approved: String,
     command: String,
 }
 
 impl RunKey {
-    /// `None` if the path of the running executable is unknown.
+    /// `None` if the path of the running executable is unknown, or in a
+    /// development build, which must not take over the entry.
     pub fn current() -> Option<Self> {
+        if cfg!(debug_assertions) {
+            return None;
+        }
         std::env::current_exe()
             .ok()
-            .map(|exe| Self::at(RUN_KEY, &exe))
+            .map(|exe| Self::at(RUN_KEY, APPROVED_KEY, &exe))
     }
 
-    fn at(key: &str, exe: &Path) -> Self {
+    fn at(key: &str, approved: &str, exe: &Path) -> Self {
         Self {
             key: key.to_owned(),
+            approved: approved.to_owned(),
             command: format!("\"{}\" {FLAG}", exe.display()),
         }
     }
@@ -45,16 +54,25 @@ impl RunKey {
             let _ = registry::set_string(&self.key, VALUE, &self.command);
         }
     }
+
+    /// Turned off in Task Manager. The format is undocumented: an odd first
+    /// byte means off; anything absent or unexpected counts as on.
+    fn disabled_by_windows(&self) -> bool {
+        registry::get_binary(&self.approved, VALUE)
+            .and_then(|bytes| bytes.first().copied())
+            .is_some_and(|flag| flag % 2 == 1)
+    }
 }
 
 impl Autostart for RunKey {
     fn is_enabled(&self) -> bool {
-        registry::get_string(&self.key, VALUE).is_some()
+        registry::get_string(&self.key, VALUE).is_some() && !self.disabled_by_windows()
     }
 
     fn set(&mut self, enabled: bool) -> io::Result<()> {
         if enabled {
-            registry::set_string(&self.key, VALUE, &self.command)
+            registry::set_string(&self.key, VALUE, &self.command)?;
+            registry::delete_value(&self.approved, VALUE)
         } else {
             registry::delete_value(&self.key, VALUE)
         }
@@ -79,7 +97,18 @@ mod tests {
         }
 
         fn run_key(&self, exe: &str) -> RunKey {
-            RunKey::at(&self.0, Path::new(exe))
+            RunKey::at(&self.0, &self.approved(), Path::new(exe))
+        }
+
+        /// A subkey of the test's own key, so it is removed along with it.
+        fn approved(&self) -> String {
+            format!(r"{}\StartupApproved", self.0)
+        }
+
+        /// Writes what Task Manager does when the user turns the entry off.
+        fn disable_in_windows(&self) {
+            let off = [3, 0, 0, 0, 0x89, 0xBE, 0x78, 0x4E, 0x7A, 0xEE, 0xDC, 0x01];
+            registry::set_binary(&self.approved(), "EniTimer", &off).unwrap();
         }
 
         fn stored(&self) -> Option<String> {
@@ -139,5 +168,67 @@ mod tests {
         key.run_key(EXE).set(false).unwrap();
         key.run_key(EXE).refresh();
         assert_eq!(key.stored(), None, "refreshing does not enable it");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn development_build_cannot_change_the_entry() {
+        assert!(RunKey::current().is_none());
+    }
+
+    #[test]
+    fn entry_disabled_in_windows_reads_as_off() {
+        let key = TestKey::new("switched-off");
+        let mut autostart = key.run_key(EXE);
+        autostart.set(true).unwrap();
+
+        key.disable_in_windows();
+
+        assert!(!autostart.is_enabled());
+        assert_eq!(key.stored().as_deref(), Some(COMMAND));
+    }
+
+    #[test]
+    fn enabling_clears_the_windows_switch() {
+        let key = TestKey::new("switched-on");
+        let mut autostart = key.run_key(EXE);
+        autostart.set(true).unwrap();
+        key.disable_in_windows();
+
+        autostart.set(true).unwrap();
+
+        assert!(autostart.is_enabled());
+        assert_eq!(registry::get_binary(&key.approved(), "EniTimer"), None);
+    }
+
+    #[test]
+    fn enabled_switch_and_odd_data_are_read_conservatively() {
+        let key = TestKey::new("odd-data");
+        let mut autostart = key.run_key(EXE);
+        autostart.set(true).unwrap();
+
+        let on = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        registry::set_binary(&key.approved(), "EniTimer", &on).unwrap();
+        assert!(autostart.is_enabled());
+
+        registry::set_binary(&key.approved(), "EniTimer", &[]).unwrap();
+        assert!(autostart.is_enabled());
+
+        registry::set_string(&key.approved(), "EniTimer", "off").unwrap();
+        assert!(autostart.is_enabled());
+    }
+
+    #[test]
+    fn refresh_does_not_re_enable() {
+        let key = TestKey::new("refresh-off");
+        key.run_key(r"C:\old\enitimer.exe").set(true).unwrap();
+        key.disable_in_windows();
+
+        key.run_key(EXE).refresh();
+
+        assert_eq!(key.stored().as_deref(), Some(COMMAND));
+        assert!(!key.run_key(EXE).is_enabled());
+        let switch = registry::get_binary(&key.approved(), "EniTimer");
+        assert_eq!(switch.and_then(|bytes| bytes.first().copied()), Some(3));
     }
 }
