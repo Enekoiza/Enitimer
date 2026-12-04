@@ -6,6 +6,7 @@ pub mod editor;
 pub mod mode;
 pub mod settings;
 pub mod state;
+mod wheel;
 mod widget;
 
 use std::time::Duration;

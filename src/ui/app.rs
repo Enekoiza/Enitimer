@@ -9,8 +9,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, ComboBox, DragValue, Id, Key, Layout, Modal, Pos2, Rect, RichText,
-    ScrollArea, TextEdit, UserAttentionType, ViewportCommand,
+    self, Align, Button, ComboBox, Id, Key, Layout, Modal, Pos2, Rect, RichText, ScrollArea,
+    TextEdit, UserAttentionType, ViewportCommand,
 };
 use jiff::tz::TimeZone;
 
@@ -22,11 +22,12 @@ use crate::platform::{self, ShellEvent, Tray};
 use crate::scheduler::Scheduler;
 use crate::storage::Storage;
 use crate::ui::alert::{self, AlertAction};
-use crate::ui::editor::Editor;
+use crate::ui::editor::{Editor, Field};
 use crate::ui::mode::{self, Settle, View};
 use crate::ui::remaining_text;
 use crate::ui::settings::{Settings, SettingsAction};
 use crate::ui::state::AppState;
+use crate::ui::wheel;
 use crate::ui::widget::{self, WidgetAction};
 use crate::update::{Status, Updater};
 
@@ -546,17 +547,17 @@ impl App {
             if editor.is_date {
                 ui.label("Fecha (día / mes / año)");
                 ui.horizontal(|ui| {
-                    ui.add(DragValue::new(&mut editor.day).range(1..=31));
+                    wheel::number(ui, editor, Field::Day);
                     ui.label("/");
-                    ui.add(DragValue::new(&mut editor.month).range(1..=12));
+                    wheel::number(ui, editor, Field::Month);
                     ui.label("/");
-                    ui.add(DragValue::new(&mut editor.year).range(1970..=9999));
+                    wheel::number(ui, editor, Field::Year);
                 });
                 ui.label("Hora");
                 ui.horizontal(|ui| {
-                    ui.add(DragValue::new(&mut editor.hour).range(0..=23));
+                    wheel::number(ui, editor, Field::Hour);
                     ui.label(":");
-                    ui.add(DragValue::new(&mut editor.minute).range(0..=59));
+                    wheel::number(ui, editor, Field::Minute);
                 });
                 ui.label("Repetición");
                 ComboBox::from_id_salt("repeat")
@@ -574,21 +575,9 @@ impl App {
                 ui.label("Duración");
                 ui.add_enabled_ui(!locked, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            DragValue::new(&mut editor.hours)
-                                .range(0..=999)
-                                .suffix(" h"),
-                        );
-                        ui.add(
-                            DragValue::new(&mut editor.minutes)
-                                .range(0..=59)
-                                .suffix(" min"),
-                        );
-                        ui.add(
-                            DragValue::new(&mut editor.seconds)
-                                .range(0..=59)
-                                .suffix(" s"),
-                        );
+                        wheel::number(ui, editor, Field::Hours);
+                        wheel::number(ui, editor, Field::Minutes);
+                        wheel::number(ui, editor, Field::Seconds);
                     });
                 });
                 if locked {

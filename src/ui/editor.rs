@@ -1,13 +1,30 @@
 //! Contents of the form that creates or edits a countdown.
 
-use jiff::Timestamp;
+use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
+use jiff::{Span, Timestamp};
 
 use crate::domain::countdown::{Countdown, Kind};
 use crate::domain::draft::{Draft, DraftError};
 use crate::domain::repeat::Repeat;
 
 const ONE_DAY_SECS: i64 = 86_400;
+/// The longest duration the form's fields can hold.
+const MAX_DURATION_SECS: i64 = 999 * 3_600 + 59 * 60 + 59;
+pub const YEARS: std::ops::RangeInclusive<i16> = 1970..=9999;
+
+/// A number of the form that can be stepped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Hours,
+    Minutes,
+    Seconds,
+    Day,
+    Month,
+    Year,
+    Hour,
+    Minute,
+}
 
 /// Holds the fields of both kinds, so that switching kind loses nothing.
 pub struct Editor {
@@ -84,6 +101,55 @@ impl Editor {
             }
         }
         editor
+    }
+
+    /// Moves `field` up or down, carrying into the larger fields. A step that
+    /// would leave the range of the form changes nothing.
+    pub fn step(&mut self, field: Field, steps: i32) {
+        let sign = i64::from(steps.signum());
+        for _ in 0..steps.unsigned_abs() {
+            match field {
+                Field::Hours => self.step_duration(sign * 3_600),
+                Field::Minutes => self.step_duration(sign * 60),
+                Field::Seconds => self.step_duration(sign),
+                Field::Day => self.step_date(Span::new().days(sign)),
+                Field::Month => self.step_date(Span::new().months(sign)),
+                Field::Year => self.step_date(Span::new().years(sign)),
+                Field::Hour => self.step_date(Span::new().hours(sign)),
+                Field::Minute => self.step_date(Span::new().minutes(sign)),
+            }
+        }
+    }
+
+    fn step_duration(&mut self, seconds: i64) {
+        let total = i64::from(self.hours) * 3_600
+            + i64::from(self.minutes) * 60
+            + i64::from(self.seconds)
+            + seconds;
+        if (0..=MAX_DURATION_SECS).contains(&total) {
+            self.hours = (total / 3_600) as u32;
+            self.minutes = (total / 60 % 60) as u32;
+            self.seconds = (total % 60) as u32;
+        }
+    }
+
+    fn step_date(&mut self, span: Span) {
+        // A day the month does not have, which can be typed, counts as its last.
+        let Ok(first) = Date::new(self.year, self.month, 1) else {
+            return;
+        };
+        let day = self.day.min(first.days_in_month());
+        let moved = DateTime::new(self.year, self.month, day, self.hour, self.minute, 0, 0)
+            .and_then(|local| local.checked_add(span));
+        if let Ok(moved) = moved
+            && YEARS.contains(&moved.year())
+        {
+            self.year = moved.year();
+            self.month = moved.month();
+            self.day = moved.day();
+            self.hour = moved.hour();
+            self.minute = moved.minute();
+        }
     }
 
     pub fn draft(&self) -> Draft {
@@ -273,5 +339,104 @@ mod tests {
 
         let countdown = list.get(id).unwrap();
         assert_eq!(countdown.target_utc(), at("2026-04-05T00:30:00Z").utc);
+    }
+
+    fn blank() -> Editor {
+        Editor::new("2026-01-01T10:00:00Z".parse().unwrap(), &TimeZone::UTC)
+    }
+
+    fn duration(editor: &Editor) -> (u32, u32, u32) {
+        (editor.hours, editor.minutes, editor.seconds)
+    }
+
+    /// An editor holding the given date and time.
+    fn dated(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> Editor {
+        let mut editor = blank();
+        (editor.year, editor.month, editor.day) = (year, month, day);
+        (editor.hour, editor.minute) = (hour, minute);
+        editor
+    }
+
+    fn date_of(editor: &Editor) -> (i16, i8, i8, i8, i8) {
+        (
+            editor.year,
+            editor.month,
+            editor.day,
+            editor.hour,
+            editor.minute,
+        )
+    }
+
+    #[test]
+    fn wheel_carries_between_duration_fields() {
+        let mut editor = blank();
+        (editor.hours, editor.minutes, editor.seconds) = (0, 59, 59);
+
+        editor.step(Field::Seconds, 1);
+        assert_eq!(duration(&editor), (1, 0, 0));
+        editor.step(Field::Minutes, -1);
+        assert_eq!(duration(&editor), (0, 59, 0));
+        editor.step(Field::Minutes, 2);
+        assert_eq!(duration(&editor), (1, 1, 0));
+        editor.step(Field::Hours, -1);
+        assert_eq!(duration(&editor), (0, 1, 0));
+    }
+
+    #[test]
+    fn wheel_stops_at_duration_limits() {
+        let mut editor = blank();
+        (editor.hours, editor.minutes, editor.seconds) = (0, 0, 30);
+        editor.step(Field::Minutes, -1);
+        editor.step(Field::Hours, -1);
+        assert_eq!(duration(&editor), (0, 0, 30), "no partial step");
+
+        (editor.hours, editor.minutes, editor.seconds) = (999, 59, 58);
+        editor.step(Field::Seconds, 5);
+        assert_eq!(duration(&editor), (999, 59, 59));
+        editor.step(Field::Hours, 1);
+        assert_eq!(duration(&editor), (999, 59, 59));
+    }
+
+    #[test]
+    fn wheel_rolls_date_over() {
+        let mut editor = dated(2026, 12, 31, 23, 59);
+
+        editor.step(Field::Minute, 1);
+        assert_eq!(date_of(&editor), (2027, 1, 1, 0, 0));
+        editor.step(Field::Hour, -1);
+        assert_eq!(date_of(&editor), (2026, 12, 31, 23, 0));
+        editor.step(Field::Day, 1);
+        assert_eq!(date_of(&editor), (2027, 1, 1, 23, 0));
+        editor.step(Field::Month, -1);
+        assert_eq!(date_of(&editor), (2026, 12, 1, 23, 0));
+        editor.step(Field::Year, 1);
+        assert_eq!(date_of(&editor), (2027, 12, 1, 23, 0));
+
+        let mut first = dated(1970, 1, 1, 0, 0);
+        first.step(Field::Minute, -1);
+        assert_eq!(date_of(&first), (1970, 1, 1, 0, 0), "before the range");
+        let mut last = dated(9999, 12, 31, 23, 59);
+        last.step(Field::Minute, 1);
+        assert_eq!(date_of(&last), (9999, 12, 31, 23, 59), "after the range");
+    }
+
+    #[test]
+    fn month_step_clamps_the_day() {
+        let mut editor = dated(2026, 1, 31, 8, 0);
+        editor.step(Field::Month, 1);
+        assert_eq!(date_of(&editor), (2026, 2, 28, 8, 0));
+
+        let mut leap = dated(2028, 2, 29, 8, 0);
+        leap.step(Field::Year, 1);
+        assert_eq!(date_of(&leap), (2029, 2, 28, 8, 0));
+    }
+
+    #[test]
+    fn invalid_date_is_clamped_first() {
+        let mut editor = dated(2027, 2, 31, 8, 0);
+
+        editor.step(Field::Day, 1);
+
+        assert_eq!(date_of(&editor), (2027, 3, 1, 8, 0));
     }
 }
