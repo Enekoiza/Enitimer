@@ -1,0 +1,54 @@
+name: Release
+
+# Publishes the version in Cargo.toml, unless it has been published already.
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Look for the version
+        id: version
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $tag = "v$($metadata.packages[0].version)"
+          $published = gh release list --limit 1000 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $new = if ($published -contains $tag) { "false" } else { "true" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "new=$new" >> $env:GITHUB_OUTPUT
+
+      - name: Update Rust
+        if: steps.version.outputs.new == 'true'
+        run: rustup update stable --no-self-update
+
+      - name: Test
+        if: steps.version.outputs.new == 'true'
+        run: cargo test --locked
+
+      - name: Build
+        if: steps.version.outputs.new == 'true'
+        run: cargo build --release --locked
+
+      # The app looks for an asset with exactly this name.
+      - name: Publish
+        if: steps.version.outputs.new == 'true'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          Copy-Item target/release/enitimer.exe EniTimer.exe
+          gh release create $env:TAG EniTimer.exe --target $env:GITHUB_SHA --title $env:TAG --generate-notes
