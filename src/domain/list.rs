@@ -195,7 +195,6 @@ fn build(id: u64, spec: Spec, now: Now) -> Countdown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::repeat::Repeat;
 
     fn start() -> Now {
         Now {

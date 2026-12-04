@@ -164,11 +164,14 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    /// Requests from outside the window, including the one to close it.
-    fn handle_requests(&mut self, ctx: &egui::Context, ringing: bool) {
+    /// Requests from outside the window, including the one to close it. Returns
+    /// whether the user asked to see the window.
+    fn handle_requests(&mut self, ctx: &egui::Context, ringing: bool) -> bool {
+        let mut opened = false;
         while let Ok(event) = self.events.try_recv() {
             match event {
                 ShellEvent::Open => {
+                    opened = true;
                     self.show_window(ctx);
                     self.hide_after_alarm = false;
                     self.hide_on_next_frame = false;
@@ -187,6 +190,7 @@ impl App {
                 self.hide_window(ctx);
             }
         }
+        opened
     }
 
     /// Everything that does not draw. Returns when it needs to run again.
@@ -207,7 +211,7 @@ impl App {
 
         let expired = self.state.tick(now);
         let ringing = !self.state.countdowns().ringing().is_empty();
-        self.handle_requests(ctx, ringing);
+        let opened = self.handle_requests(ctx, ringing);
         if ringing && self.hidden {
             self.show_window(ctx);
             self.hide_after_alarm = true;
@@ -229,7 +233,8 @@ impl App {
             .map(|countdown| (countdown.id(), countdown.name()))
             .collect();
         self.notices.update(&pending, locked);
-        if hide_now {
+        // Opening the window by hand outranks hiding it after sign-in.
+        if hide_now && !opened {
             if ringing {
                 self.hide_after_alarm = true;
             } else {
@@ -713,7 +718,6 @@ mod tests {
     use super::*;
     use crate::alarm::{Notifier, Sound};
     use crate::domain::draft::Draft;
-    use crate::domain::repeat::Repeat;
     use crate::domain::window::AlarmSound;
     use crate::platform::Autostart;
 
@@ -1247,6 +1251,43 @@ mod tests {
         update(&ctx, &mut app, later(now, 61));
 
         assert!(app.hidden);
+    }
+
+    #[test]
+    fn opening_right_after_autostart_keeps_the_window() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut app = autostarted(true);
+        let (tray, events) = mpsc::channel();
+        app.events = events;
+        update(&ctx, &mut app, now);
+        tray.send(ShellEvent::Open).unwrap();
+
+        let sent = commands(&ctx, &mut app, now, RawInput::default());
+
+        assert!(sent.contains(&SHOW));
+        assert!(!sent.contains(&HIDE));
+        assert!(!app.hidden);
+    }
+
+    #[test]
+    fn opening_right_after_autostart_keeps_the_window_after_the_alarm() {
+        let ctx = egui::Context::default();
+        let now = Now::read();
+        let mut app = autostarted(true);
+        let (tray, events) = mpsc::channel();
+        app.events = events;
+        add_minute_timer(&mut app, now);
+        update(&ctx, &mut app, now);
+        tray.send(ShellEvent::Open).unwrap();
+        update(&ctx, &mut app, later(now, 60));
+        assert_eq!(app.view, Some(View::Alert));
+
+        app.on_alert(AlertAction::Stop, 5, later(now, 60));
+        let sent = commands(&ctx, &mut app, later(now, 61), RawInput::default());
+
+        assert!(!sent.contains(&HIDE));
+        assert!(!app.hidden);
     }
 
     #[test]

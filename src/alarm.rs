@@ -111,7 +111,6 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::domain::window::AlarmSound;
 
     type Calls = Rc<RefCell<Vec<&'static str>>>;
 

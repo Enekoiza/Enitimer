@@ -206,7 +206,7 @@ mod tests {
     use super::*;
     use crate::domain::countdown::Countdown;
     use crate::domain::repeat::Repeat;
-    use crate::domain::window::{AlarmSound, Mode, Position, SnoozeMinutes};
+    use crate::domain::window::{Mode, Position, SnoozeMinutes};
     use crate::storage::tests::TempDir;
 
     fn start() -> Now {

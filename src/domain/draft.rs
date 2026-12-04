@@ -109,7 +109,6 @@ fn name_or(name: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::repeat::Repeat;
 
     fn now() -> Timestamp {
         "2026-01-01T10:00:00Z".parse().unwrap()

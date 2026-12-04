@@ -339,7 +339,6 @@ fn record(countdown: &Countdown) -> Record {
 
 #[cfg(test)]
 pub mod tests {
-    use crate::domain::repeat::Repeat;
     use std::time::Instant;
 
     use super::*;
