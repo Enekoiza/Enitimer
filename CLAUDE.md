@@ -22,14 +22,17 @@ The maintainer chooses the version. Do not change `version` in `Cargo.toml`
 unless asked to.
 
 1. In the pull request, raise `version` in `Cargo.toml` and run `cargo build`
-   so that `Cargo.lock` follows.
+   so that `Cargo.lock` follows. The pull request runs
+   `.github/workflows/ci.yml` (fmt, clippy, tests), which must pass before
+   merging.
 2. Merge it into `master`.
 3. `.github/workflows/release.yml` tests, builds and publishes release
    `vX.Y.Z` with `EniTimer.exe` attached.
 
 A merge that leaves the version unchanged publishes nothing.
 
-- The version is `major.minor.patch` and must be higher than the last release.
+- The version is `major.minor.patch` and must be higher than the last release;
+  the release workflow fails otherwise.
 - Do not create tags or releases by hand.
 
 ## In-app updates

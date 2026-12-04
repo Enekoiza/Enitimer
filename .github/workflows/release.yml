@@ -1,6 +1,7 @@
 name: Release
 
-# Publishes the version in Cargo.toml, unless it has been published already.
+# Publishes the version in Cargo.toml if it has not been published yet; fails if
+# it is not higher than the last release.
 on:
   push:
     branches: [master]
@@ -17,17 +18,35 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Look for the version
         id: version
         shell: pwsh
         run: |
           $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
-          $tag = "v$($metadata.packages[0].version)"
-          $published = gh release list --limit 1000 --json tagName --jq '.[].tagName'
+          $version = $metadata.packages[0].version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            Write-Output "::error::Version $version is not major.minor.patch"
+            exit 1
+          }
+          $tag = "v$version"
+          $published = @(gh release list --limit 1000 --exclude-drafts --json tagName --jq '.[].tagName')
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $new = if ($published -contains $tag) { "false" } else { "true" }
+          if ($published -contains $tag) {
+            $new = "false"
+          } else {
+            $highest = $published |
+              Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } |
+              ForEach-Object { [version]$_.Substring(1) } |
+              Sort-Object -Descending |
+              Select-Object -First 1
+            if ($highest -and [version]$version -le $highest) {
+              Write-Output "::error::Version $tag is not higher than the last release v$highest"
+              exit 1
+            }
+            $new = "true"
+          }
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "new=$new" >> $env:GITHUB_OUTPUT
 
@@ -51,4 +70,4 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           Copy-Item target/release/enitimer.exe EniTimer.exe
-          gh release create $env:TAG EniTimer.exe --target $env:GITHUB_SHA --title $env:TAG --generate-notes
+          gh release create $env:TAG EniTimer.exe --target $env:GITHUB_SHA --title $env:TAG --generate-notes --latest
