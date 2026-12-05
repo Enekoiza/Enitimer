@@ -13,7 +13,7 @@ use crate::domain::countdown::{Countdown, Kind, Now};
 use crate::domain::list::Countdowns;
 use crate::domain::repeat::Repeat;
 use crate::domain::window::{
-    AlarmSound, Mode, NormalPlacement, Position, Preferences, SnoozeMinutes,
+    AlarmSound, Mode, NormalPlacement, Position, Preferences, SnoozeMinutes, Volume,
 };
 
 const VERSION: u32 = 1;
@@ -45,6 +45,8 @@ struct WindowRecord {
     snooze_minutes: Option<u32>,
     /// Missing in v1.0 files.
     alarm_sound: Option<u32>,
+    /// Missing in v1.2 files.
+    volume: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -286,6 +288,7 @@ fn preferences(record: WindowRecord) -> Preferences {
         sound: record
             .alarm_sound
             .map_or_else(AlarmSound::default, AlarmSound::new),
+        volume: record.volume.map_or_else(Volume::default, Volume::new),
     }
 }
 
@@ -306,6 +309,7 @@ fn window_record(window: &Preferences) -> WindowRecord {
         widget_pixels_per_point: widget.and_then(|position| position.pixels_per_point),
         snooze_minutes: Some(window.snooze.get()),
         alarm_sound: Some(window.sound.get().into()),
+        volume: Some(window.volume.get().into()),
     }
 }
 
@@ -352,7 +356,9 @@ pub mod tests {
     use super::*;
     use crate::domain::countdown::Countdown;
     use crate::domain::list::Spec;
-    use crate::domain::window::{AlarmSound, Mode, NormalPlacement, Position, SnoozeMinutes};
+    use crate::domain::window::{
+        AlarmSound, Mode, NormalPlacement, Position, SnoozeMinutes, Volume,
+    };
 
     /// A directory of its own for each test, removed on drop.
     pub struct TempDir(PathBuf);
@@ -618,6 +624,7 @@ pub mod tests {
             widget: Some(Position::new([1500.0, 40.0], 2.0)),
             snooze: SnoozeMinutes::default(),
             sound: AlarmSound::default(),
+            volume: Volume::default(),
         };
 
         storage.save(&sample(start()), &prefs).unwrap();
@@ -827,6 +834,7 @@ pub mod tests {
         let storage = Storage::new(dir.file());
         let window = Preferences {
             sound: AlarmSound::new(6),
+            volume: Volume::default(),
             ..Preferences::default()
         };
 
@@ -1026,5 +1034,30 @@ pub mod tests {
         storage.save(&Countdowns::default(), &window).unwrap();
 
         assert_eq!(storage.load(start()).window.sound, AlarmSound::CUSTOM);
+    }
+
+    #[test]
+    fn volume_round_trips() {
+        let dir = TempDir::new("volume");
+        let storage = Storage::new(dir.file());
+        let window = Preferences {
+            volume: Volume::new(40),
+            ..Preferences::default()
+        };
+
+        storage.save(&Countdowns::default(), &window).unwrap();
+
+        assert_eq!(storage.load(start()).window.volume, Volume::new(40));
+    }
+
+    #[test]
+    fn missing_volume_loads_full() {
+        let dir = TempDir::new("volume-missing");
+        fs::write(dir.file(), r#"{"version":1,"countdowns":[],"window":{}}"#).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        assert_eq!(loaded.window.volume, Volume::default());
     }
 }

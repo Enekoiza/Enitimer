@@ -105,6 +105,31 @@ impl Default for AlarmSound {
     }
 }
 
+/// How loud the alarm plays, as a percentage of the Windows volume. It cannot
+/// be silenced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Volume(u8);
+
+impl Volume {
+    pub const MIN: u8 = 10;
+    pub const MAX: u8 = 100;
+
+    /// Values out of range are brought to the nearest limit.
+    pub fn new(percent: u32) -> Self {
+        Self(percent.clamp(Self::MIN.into(), Self::MAX.into()) as u8)
+    }
+
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self(Self::MAX)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Preferences {
     pub mode: Mode,
@@ -114,6 +139,7 @@ pub struct Preferences {
     /// The last snooze length chosen.
     pub snooze: SnoozeMinutes,
     pub sound: AlarmSound,
+    pub volume: Volume,
 }
 
 impl Preferences {
@@ -143,6 +169,7 @@ mod tests {
             widget: Some(Position::new([100.0, 100.0], 1.0)),
             snooze: SnoozeMinutes::default(),
             sound: AlarmSound::default(),
+            volume: Volume::default(),
         };
 
         prefs.discard_offscreen(1.0, |p| p[0] >= 0.0);
@@ -168,6 +195,7 @@ mod tests {
             widget: Some(Position::new([1000.0, 0.0], 2.0)),
             snooze: SnoozeMinutes::default(),
             sound: AlarmSound::default(),
+            volume: Volume::default(),
         };
 
         prefs.discard_offscreen(1.0, |[x, _]| x < 1500.0);
@@ -213,5 +241,13 @@ mod tests {
     fn custom_sound_is_a_valid_choice() {
         assert_eq!(AlarmSound::new(11), AlarmSound::CUSTOM);
         assert_ne!(AlarmSound::new(10), AlarmSound::CUSTOM);
+    }
+
+    #[test]
+    fn volume_is_kept_in_range() {
+        assert_eq!(Volume::default().get(), 100);
+        assert_eq!(Volume::new(0).get(), 10);
+        assert_eq!(Volume::new(55).get(), 55);
+        assert_eq!(Volume::new(1_000).get(), 100);
     }
 }

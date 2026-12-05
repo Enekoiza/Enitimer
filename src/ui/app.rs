@@ -275,8 +275,9 @@ impl App {
         }
 
         let locked = ringing && (self.is_locked)();
+        let window = self.state.window();
         self.alarm
-            .update(ringing, locked, self.state.window().sound);
+            .update(ringing, locked, window.sound, window.volume);
         let pending: Vec<(u64, &str)> = self
             .state
             .countdowns()
@@ -440,8 +441,12 @@ impl App {
 
         self.form(&ctx);
         self.delete_confirmation(&ctx);
-        let sound = self.state.window().sound;
-        if let Some(action) = self.settings.show(&ctx, sound, self.update_status()) {
+        let window = self.state.window();
+        let status = self.update_status();
+        if let Some(action) = self
+            .settings
+            .show(&ctx, window.sound, window.volume, status)
+        {
             self.on_settings(action);
             ctx.request_repaint();
         }
@@ -451,7 +456,16 @@ impl App {
         match action {
             SettingsAction::Autostart(enabled) => self.settings.set_autostart(enabled),
             SettingsAction::Sound(sound) => self.state.set_sound(sound),
-            SettingsAction::Preview => self.alarm.preview(self.state.window().sound),
+            SettingsAction::Preview => {
+                let window = self.state.window();
+                self.alarm.preview(window.sound, window.volume);
+            }
+            SettingsAction::Volume { volume, released } => {
+                self.state.set_volume(volume);
+                if released {
+                    self.state.save_volume();
+                }
+            }
             SettingsAction::CheckUpdate => {
                 if let Some(updater) = &mut self.updater {
                     let repaint = self.repaint.clone();
@@ -822,7 +836,7 @@ mod tests {
     use super::*;
     use crate::alarm::{Notifier, Sound};
     use crate::domain::draft::Draft;
-    use crate::domain::window::AlarmSound;
+    use crate::domain::window::{AlarmSound, Volume};
     use crate::platform::Autostart;
     use crate::update::UpdateError;
     use crate::update::fake::{FakeSource, INSTALLED_AT, NEW_EXE, finish};
@@ -830,7 +844,7 @@ mod tests {
     struct Recorder(Rc<RefCell<Vec<&'static str>>>);
 
     impl Sound for Recorder {
-        fn start(&mut self, _sound: AlarmSound) {
+        fn start(&mut self, _sound: AlarmSound, _volume: Volume) {
             self.0.borrow_mut().push("start");
         }
 
@@ -838,9 +852,10 @@ mod tests {
             self.0.borrow_mut().push("stop");
         }
 
-        fn preview(&mut self, sound: AlarmSound) {
-            self.0.borrow_mut().push(match sound.get() {
-                3 => "preview 3",
+        fn preview(&mut self, sound: AlarmSound, volume: Volume) {
+            self.0.borrow_mut().push(match (sound.get(), volume.get()) {
+                (3, 100) => "preview 3",
+                (3, 40) => "preview 3 at 40",
                 _ => "preview other",
             });
         }
@@ -1652,5 +1667,20 @@ mod tests {
         app.settings.open();
 
         assert!(app.settings.panel().unwrap().custom);
+    }
+
+    #[test]
+    fn chosen_volume_reaches_the_preview() {
+        let (mut app, fakes) = app_with_fakes();
+        app.on_settings(SettingsAction::Sound(AlarmSound::new(3)));
+
+        app.on_settings(SettingsAction::Volume {
+            volume: Volume::new(40),
+            released: true,
+        });
+        app.on_settings(SettingsAction::Preview);
+
+        assert_eq!(app.state.window().volume, Volume::new(40));
+        assert_eq!(*fakes.sound.borrow(), ["preview 3 at 40"]);
     }
 }

@@ -1,17 +1,17 @@
 //! The alarm sound.
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Media::Audio::{
-    PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_LOOP, SND_NODEFAULT,
+    PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_LOOP, SND_MEMORY, SND_NODEFAULT,
 };
 
 use super::wide;
 use crate::alarm::Sound;
-use crate::domain::window::AlarmSound;
+use crate::domain::window::{AlarmSound, Volume};
 
 const FALLBACK_ALIAS: &str = "SystemExclamation";
 
@@ -44,43 +44,88 @@ fn alarm_source(windows_dir: Option<&Path>, custom: Option<&Path>, sound: AlarmS
 /// Whether `file` is a whole PCM WAV file. Windows plays in the background and
 /// says nothing about one it cannot play, which would leave the alarm silent.
 pub fn is_playable(file: &Path) -> bool {
-    is_pcm_wav(file).unwrap_or(false)
+    File::open(file)
+        .and_then(samples_of)
+        .is_ok_and(|samples| samples.is_some())
 }
 
-fn is_pcm_wav(path: &Path) -> io::Result<bool> {
+/// Where the samples of a PCM WAV file are.
+struct Samples {
+    bits: u16,
+    start: u64,
+    length: u32,
+}
+
+/// `None` if `wav` is not a whole PCM WAV file.
+fn samples_of(mut wav: impl Read + Seek) -> io::Result<Option<Samples>> {
     const PCM: u16 = 1;
 
-    let mut file = File::open(path)?;
-    let length = file.metadata()?.len();
+    let end = wav.seek(SeekFrom::End(0))?;
+    wav.rewind()?;
     let mut header = [0; 12];
-    file.read_exact(&mut header)?;
+    wav.read_exact(&mut header)?;
     if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
-        return Ok(false);
+        return Ok(None);
     }
 
     // Chunks follow, each padded to an even size. Running out of them is an error.
-    let mut pcm = false;
+    let mut bits = None;
     loop {
         let mut chunk = [0; 8];
-        file.read_exact(&mut chunk)?;
+        wav.read_exact(&mut chunk)?;
         let [a, b, c, d, size @ ..] = chunk;
         let size = u32::from_le_bytes(size);
         let mut skip = i64::from(size) + i64::from(size % 2);
         match &[a, b, c, d] {
             b"fmt " => {
-                let mut format = [0; 2];
-                file.read_exact(&mut format)?;
-                pcm = u16::from_le_bytes(format) == PCM;
+                let mut kind = [0; 2];
+                wav.read_exact(&mut kind)?;
                 skip -= 2;
+                // The sample size is the last field of the common format. One too
+                // short to hold it has no size that can be scaled.
+                let mut size_of_sample = [0; 2];
+                if size >= 16 {
+                    let mut rest = [0; 14];
+                    wav.read_exact(&mut rest)?;
+                    size_of_sample = [rest[12], rest[13]];
+                    skip -= 14;
+                }
+                bits =
+                    (u16::from_le_bytes(kind) == PCM).then(|| u16::from_le_bytes(size_of_sample));
             }
             b"data" => {
-                let end = file.stream_position()? + u64::from(size);
-                return Ok(pcm && size > 0 && end <= length);
+                let start = wav.stream_position()?;
+                let whole = size > 0 && start + u64::from(size) <= end;
+                return Ok(bits.filter(|_| whole).map(|bits| Samples {
+                    bits,
+                    start,
+                    length: size,
+                }));
             }
             _ => {}
         }
-        file.seek(SeekFrom::Current(skip))?;
+        wav.seek(SeekFrom::Current(skip))?;
     }
+}
+
+/// `wav` with its samples brought down to `volume`. `None` if it is not 16-bit
+/// PCM, so that it has to be played as it is.
+fn scaled(wav: &[u8], volume: Volume) -> Option<Vec<u8>> {
+    let samples = samples_of(Cursor::new(wav)).ok().flatten()?;
+    if samples.bits != 16 {
+        return None;
+    }
+    let start = usize::try_from(samples.start).ok()?;
+    let length = usize::try_from(samples.length).ok()?;
+    let mut quiet = wav.to_vec();
+    let data = quiet.get_mut(start..start.checked_add(length)?)?;
+    for sample in data.as_chunks_mut::<2>().0 {
+        let value = i32::from(i16::from_le_bytes(*sample));
+        // Never louder than the original, so it still fits.
+        let value = (value * i32::from(volume.get()) / i32::from(Volume::MAX)) as i16;
+        *sample = value.to_le_bytes();
+    }
+    Some(quiet)
 }
 
 fn file_name(sound: AlarmSound) -> String {
@@ -102,38 +147,82 @@ fn play(source: &Source, mode: u32) -> bool {
     unsafe { PlaySoundW(name.as_ptr(), std::ptr::null_mut(), kind | SND_ASYNC | mode) != 0 }
 }
 
-fn play_choice(custom: Option<&Path>, sound: AlarmSound, mode: u32) {
-    let windows_dir = std::env::var_os("SystemRoot").map(PathBuf::from);
-    let source = alarm_source(windows_dir.as_deref(), custom, sound);
-    if !play(&source, mode) && source != Source::SystemAlias {
-        play(&Source::SystemAlias, mode);
+/// What to play from memory instead of `source` to be heard at `volume`.
+/// `None` to play `source` as it is: at full volume, or when it cannot be
+/// brought down, as a loud alarm is better than none.
+fn attenuated(source: &Source, volume: Volume) -> Option<Vec<u8>> {
+    match source {
+        Source::File(path) if volume.get() < Volume::MAX => {
+            scaled(&std::fs::read(path).ok()?, volume)
+        }
+        _ => None,
     }
+}
+
+/// Stops whatever this process is playing.
+fn silence() {
+    // SAFETY: a null name needs no memory.
+    unsafe { PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0) };
 }
 
 /// The alarm sound, repeated until stopped.
 pub struct SystemSound {
     /// Where the user's own file would be.
     custom: Option<PathBuf>,
+    /// The sound being played from memory, which Windows reads until it is
+    /// stopped. Never changed without silencing first.
+    buffer: Vec<u8>,
 }
 
 impl SystemSound {
     pub fn new(custom: Option<PathBuf>) -> Self {
-        Self { custom }
+        Self {
+            custom,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn play_choice(&mut self, sound: AlarmSound, volume: Volume, mode: u32) {
+        let windows_dir = std::env::var_os("SystemRoot").map(PathBuf::from);
+        let source = alarm_source(windows_dir.as_deref(), self.custom.as_deref(), sound);
+        if let Some(quiet) = attenuated(&source, volume) {
+            silence();
+            self.buffer = quiet;
+            if self.play_buffer(mode) {
+                return;
+            }
+        }
+        if !play(&source, mode) && source != Source::SystemAlias {
+            play(&Source::SystemAlias, mode);
+        }
+    }
+
+    fn play_buffer(&self, mode: u32) -> bool {
+        let flags = SND_MEMORY | SND_NODEFAULT | SND_ASYNC | mode;
+        // SAFETY: with `SND_MEMORY` the pointer is to the bytes of a whole WAV
+        // file, checked by `scaled`. They stay untouched until the next
+        // `silence`, which comes before any change to them and before the drop.
+        unsafe { PlaySoundW(self.buffer.as_ptr().cast(), std::ptr::null_mut(), flags) != 0 }
     }
 }
 
 impl Sound for SystemSound {
-    fn start(&mut self, sound: AlarmSound) {
-        play_choice(self.custom.as_deref(), sound, SND_LOOP);
+    fn start(&mut self, sound: AlarmSound, volume: Volume) {
+        self.play_choice(sound, volume, SND_LOOP);
     }
 
-    fn preview(&mut self, sound: AlarmSound) {
-        play_choice(self.custom.as_deref(), sound, 0);
+    fn preview(&mut self, sound: AlarmSound, volume: Volume) {
+        self.play_choice(sound, volume, 0);
     }
 
     fn stop(&mut self) {
-        // SAFETY: a null name stops whatever this process is playing.
-        unsafe { PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0) };
+        silence();
+    }
+}
+
+impl Drop for SystemSound {
+    fn drop(&mut self) {
+        silence();
     }
 }
 
@@ -275,5 +364,100 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&windows).unwrap();
+    }
+
+    /// A mono PCM file holding `data` as samples of the given size.
+    fn samples(bits: u16, data: &[u8]) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        bytes.extend([0; 10]);
+        bytes.extend(bits.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(data);
+        bytes
+    }
+
+    fn sixteen(values: &[i16]) -> Vec<u8> {
+        let data: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        samples(16, &data)
+    }
+
+    #[test]
+    fn scales_16_bit_samples() {
+        let file = sixteen(&[1_000, -1_000, i16::MAX, i16::MIN, 0]);
+
+        assert_eq!(
+            scaled(&file, Volume::new(50)),
+            Some(sixteen(&[500, -500, 16_383, -16_384, 0]))
+        );
+        assert_eq!(scaled(&file, Volume::default()), Some(file.clone()));
+    }
+
+    #[test]
+    fn scaling_keeps_the_headers() {
+        let mut file = sixteen(&[1_000]);
+        file.extend(b"LIST\x02\0\0\0ab");
+
+        let quiet = scaled(&file, Volume::new(10)).unwrap();
+
+        assert_eq!(quiet[..44], file[..44]);
+        assert_eq!(quiet[44..46], 100_i16.to_le_bytes());
+        assert_eq!(quiet[46..], file[46..]);
+    }
+
+    #[test]
+    fn does_not_scale_other_formats() {
+        let whole = sixteen(&[1, 2]);
+        for file in [
+            samples(8, &[1, 2]),
+            samples(24, &[1, 2, 3]),
+            wav(3),
+            whole[..whole.len() - 1].to_vec(),
+            b"not a sound at all".to_vec(),
+            Vec::new(),
+        ] {
+            assert_eq!(scaled(&file, Volume::new(50)), None);
+        }
+    }
+
+    /// A sound file holding `contents`, in a folder of its own.
+    fn sound_file(test: &str, contents: &[u8]) -> (PathBuf, Source) {
+        let folder = windows_with(test, &[]);
+        let file = folder.join("sound.wav");
+        std::fs::write(&file, contents).unwrap();
+        (folder, Source::File(file))
+    }
+
+    #[test]
+    fn full_volume_plays_the_file() {
+        let (folder, source) = sound_file("volume-full", &sixteen(&[1_000]));
+
+        assert_eq!(attenuated(&source, Volume::default()), None);
+
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn lower_volume_plays_from_memory() {
+        let (folder, source) = sound_file("volume-low", &sixteen(&[1_000]));
+
+        assert_eq!(attenuated(&source, Volume::new(30)), Some(sixteen(&[300])));
+
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn unscalable_file_plays_in_full() {
+        let (folder, source) = sound_file("volume-unscalable", &samples(8, &[1, 2]));
+        let missing = Source::File(folder.join("missing.wav"));
+
+        for source in [source, missing, Source::SystemAlias] {
+            assert_eq!(attenuated(&source, Volume::new(30)), None);
+        }
+
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, ComboBox, Id, Modal};
+use eframe::egui::{self, ComboBox, Id, Modal, Slider};
 
-use crate::domain::window::AlarmSound;
+use crate::domain::window::{AlarmSound, Volume};
 use crate::platform::{self, Autostart};
 use crate::update::{Status, UpdateError};
 
@@ -22,6 +22,11 @@ pub enum SettingsAction {
     Autostart(bool),
     Sound(AlarmSound),
     Preview,
+    /// The slider has moved. `released` once it is let go.
+    Volume {
+        volume: Volume,
+        released: bool,
+    },
     CheckUpdate,
     Close,
 }
@@ -81,6 +86,7 @@ impl Settings {
         &self,
         ctx: &egui::Context,
         sound: AlarmSound,
+        volume: Volume,
         update: Option<Status>,
     ) -> Option<SettingsAction> {
         let panel = self.panel.as_ref()?;
@@ -123,6 +129,15 @@ impl Settings {
                     action = Some(SettingsAction::Preview);
                 }
             });
+            ui.label("Volumen");
+            let mut percent = volume.get();
+            let slider = ui.add(Slider::new(&mut percent, Volume::MIN..=Volume::MAX).suffix(" %"));
+            if slider.changed() || slider.drag_stopped() {
+                action = Some(SettingsAction::Volume {
+                    volume: Volume::new(percent.into()),
+                    released: !slider.dragged(),
+                });
+            }
 
             ui.separator();
             ui.label(concat!("Versión ", env!("CARGO_PKG_VERSION")));

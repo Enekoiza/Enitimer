@@ -1,13 +1,13 @@
 //! Decides when the alarm sound plays and when it is announced.
 
-use crate::domain::window::AlarmSound;
+use crate::domain::window::{AlarmSound, Volume};
 
 /// A sound that repeats until it is stopped.
 pub trait Sound {
-    fn start(&mut self, sound: AlarmSound);
+    fn start(&mut self, sound: AlarmSound, volume: Volume);
     fn stop(&mut self);
     /// Plays it once, to let the user hear it.
-    fn preview(&mut self, sound: AlarmSound);
+    fn preview(&mut self, sound: AlarmSound, volume: Volume);
 }
 
 pub struct Alarm {
@@ -24,21 +24,21 @@ impl Alarm {
     }
 
     /// Does nothing while the alarm itself is playing.
-    pub fn preview(&mut self, sound: AlarmSound) {
+    pub fn preview(&mut self, sound: AlarmSound, volume: Volume) {
         if !self.playing {
-            self.sound.preview(sound);
+            self.sound.preview(sound, volume);
         }
     }
 
     /// Plays while something is ringing and the PC is not locked.
-    pub fn update(&mut self, ringing: bool, locked: bool, sound: AlarmSound) {
+    pub fn update(&mut self, ringing: bool, locked: bool, sound: AlarmSound, volume: Volume) {
         let play = ringing && !locked;
         if play == self.playing {
             return;
         }
         self.playing = play;
         if play {
-            self.sound.start(sound);
+            self.sound.start(sound, volume);
         } else {
             self.sound.stop();
         }
@@ -47,7 +47,7 @@ impl Alarm {
 
 impl Drop for Alarm {
     fn drop(&mut self) {
-        self.update(false, false, AlarmSound::default());
+        self.update(false, false, AlarmSound::default(), Volume::default());
     }
 }
 
@@ -117,9 +117,10 @@ mod tests {
     struct Recorder(Calls);
 
     impl Sound for Recorder {
-        fn start(&mut self, sound: AlarmSound) {
-            self.0.borrow_mut().push(match sound.get() {
-                1 => "start",
+        fn start(&mut self, sound: AlarmSound, volume: Volume) {
+            self.0.borrow_mut().push(match (sound.get(), volume.get()) {
+                (1, 100) => "start",
+                (1, 40) => "start at 40",
                 _ => "start other",
             });
         }
@@ -128,8 +129,11 @@ mod tests {
             self.0.borrow_mut().push("stop");
         }
 
-        fn preview(&mut self, _sound: AlarmSound) {
-            self.0.borrow_mut().push("preview");
+        fn preview(&mut self, _sound: AlarmSound, volume: Volume) {
+            self.0.borrow_mut().push(match volume.get() {
+                40 => "preview at 40",
+                _ => "preview",
+            });
         }
     }
 
@@ -142,8 +146,8 @@ mod tests {
     fn starts_sound_once_while_ringing() {
         let (mut alarm, calls) = alarm();
 
-        alarm.update(true, false, AlarmSound::default());
-        alarm.update(true, false, AlarmSound::default());
+        alarm.update(true, false, AlarmSound::default(), Volume::default());
+        alarm.update(true, false, AlarmSound::default(), Volume::default());
 
         assert_eq!(*calls.borrow(), ["start"]);
     }
@@ -152,20 +156,20 @@ mod tests {
     fn stays_silent_while_locked() {
         let (mut alarm, calls) = alarm();
 
-        alarm.update(true, true, AlarmSound::default());
+        alarm.update(true, true, AlarmSound::default(), Volume::default());
         assert!(calls.borrow().is_empty());
 
-        alarm.update(true, false, AlarmSound::default());
-        alarm.update(true, true, AlarmSound::default());
+        alarm.update(true, false, AlarmSound::default(), Volume::default());
+        alarm.update(true, true, AlarmSound::default(), Volume::default());
         assert_eq!(*calls.borrow(), ["start", "stop"], "locking silences it");
     }
 
     #[test]
     fn starts_on_unlock() {
         let (mut alarm, calls) = alarm();
-        alarm.update(true, true, AlarmSound::default());
+        alarm.update(true, true, AlarmSound::default(), Volume::default());
 
-        alarm.update(true, false, AlarmSound::default());
+        alarm.update(true, false, AlarmSound::default(), Volume::default());
 
         assert_eq!(*calls.borrow(), ["start"]);
     }
@@ -173,11 +177,11 @@ mod tests {
     #[test]
     fn stops_when_nothing_rings() {
         let (mut alarm, calls) = alarm();
-        alarm.update(false, false, AlarmSound::default());
+        alarm.update(false, false, AlarmSound::default(), Volume::default());
         assert!(calls.borrow().is_empty());
-        alarm.update(true, false, AlarmSound::default());
+        alarm.update(true, false, AlarmSound::default(), Volume::default());
 
-        alarm.update(false, false, AlarmSound::default());
+        alarm.update(false, false, AlarmSound::default(), Volume::default());
 
         assert_eq!(*calls.borrow(), ["start", "stop"]);
     }
@@ -186,15 +190,33 @@ mod tests {
     fn starts_with_the_chosen_sound() {
         let (mut alarm, calls) = alarm();
 
-        alarm.update(true, false, AlarmSound::new(3));
+        alarm.update(true, false, AlarmSound::new(3), Volume::default());
 
         assert_eq!(*calls.borrow(), ["start other"]);
     }
 
     #[test]
+    fn alarm_plays_at_the_chosen_volume() {
+        let (mut alarm, calls) = alarm();
+
+        alarm.update(true, false, AlarmSound::default(), Volume::new(40));
+
+        assert_eq!(*calls.borrow(), ["start at 40"]);
+    }
+
+    #[test]
+    fn preview_uses_the_volume() {
+        let (mut alarm, calls) = alarm();
+
+        alarm.preview(AlarmSound::default(), Volume::new(40));
+
+        assert_eq!(*calls.borrow(), ["preview at 40"]);
+    }
+
+    #[test]
     fn dropping_stops_the_sound() {
         let (mut alarm, calls) = alarm();
-        alarm.update(true, false, AlarmSound::default());
+        alarm.update(true, false, AlarmSound::default(), Volume::default());
 
         drop(alarm);
 
