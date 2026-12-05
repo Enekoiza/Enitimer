@@ -78,20 +78,26 @@ fn samples_of(mut wav: impl Read + Seek) -> io::Result<Option<Samples>> {
         let mut skip = i64::from(size) + i64::from(size % 2);
         match &[a, b, c, d] {
             b"fmt " => {
-                let mut kind = [0; 2];
-                wav.read_exact(&mut kind)?;
-                skip -= 2;
-                // The sample size is the last field of the common format. One too
-                // short to hold it has no size that can be scaled.
-                let mut size_of_sample = [0; 2];
+                // PlaySound needs at least the common PCM format: tag, channels, rate,
+                // byte rate, block align and sample size. A shorter chunk, or one with
+                // fields Windows rejects, leaves nothing that can be played.
+                bits = None;
                 if size >= 16 {
-                    let mut rest = [0; 14];
-                    wav.read_exact(&mut rest)?;
-                    size_of_sample = [rest[12], rest[13]];
-                    skip -= 14;
+                    let mut format = [0; 16];
+                    wav.read_exact(&mut format)?;
+                    skip -= 16;
+                    let kind = u16::from_le_bytes([format[0], format[1]]);
+                    let channels = u16::from_le_bytes([format[2], format[3]]);
+                    let rate = u32::from_le_bytes([format[4], format[5], format[6], format[7]]);
+                    let block_align = u16::from_le_bytes([format[12], format[13]]);
+                    let size_of_sample = u16::from_le_bytes([format[14], format[15]]);
+                    bits = (kind == PCM
+                        && channels > 0
+                        && rate > 0
+                        && block_align > 0
+                        && matches!(size_of_sample, 8 | 16 | 24 | 32))
+                    .then_some(size_of_sample);
                 }
-                bits =
-                    (u16::from_le_bytes(kind) == PCM).then(|| u16::from_le_bytes(size_of_sample));
             }
             b"data" => {
                 let start = wav.stream_position()?;
@@ -299,7 +305,11 @@ mod tests {
     fn wav(format: u16) -> Vec<u8> {
         let mut bytes = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0".to_vec();
         bytes.extend(format.to_le_bytes());
-        bytes.extend([0; 14]);
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(8_000_u32.to_le_bytes());
+        bytes.extend(16_000_u32.to_le_bytes());
+        bytes.extend(2_u16.to_le_bytes());
+        bytes.extend(16_u16.to_le_bytes());
         bytes.extend(b"data\x04\0\0\0\0\0\0\0");
         bytes
     }
@@ -366,11 +376,20 @@ mod tests {
         std::fs::remove_dir_all(&windows).unwrap();
     }
 
+    /// The RIFF header and a PCM `fmt ` chunk with the given fields.
+    fn pcm_header(channels: u16, rate: u32, block_align: u16, bits: u16) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0".to_vec();
+        bytes.extend(channels.to_le_bytes());
+        bytes.extend(rate.to_le_bytes());
+        bytes.extend((rate * u32::from(block_align)).to_le_bytes());
+        bytes.extend(block_align.to_le_bytes());
+        bytes.extend(bits.to_le_bytes());
+        bytes
+    }
+
     /// A mono PCM file holding `data` as samples of the given size.
     fn samples(bits: u16, data: &[u8]) -> Vec<u8> {
-        let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
-        bytes.extend([0; 10]);
-        bytes.extend(bits.to_le_bytes());
+        let mut bytes = pcm_header(1, 8_000, bits / 8, bits);
         bytes.extend(b"data");
         bytes.extend((data.len() as u32).to_le_bytes());
         bytes.extend(data);
@@ -420,6 +439,35 @@ mod tests {
             Vec::new(),
         ] {
             assert_eq!(scaled(&file, Volume::new(50)), None);
+        }
+    }
+
+    #[test]
+    fn only_formats_windows_plays_are_playable() {
+        let playable = |bytes: &[u8]| samples_of(Cursor::new(bytes)).ok().flatten().is_some();
+        let with_data = |mut bytes: Vec<u8>| {
+            bytes.extend(b"data\x02\0\0\0\0\0");
+            bytes
+        };
+
+        for bits in [8, 16, 24, 32] {
+            assert!(
+                playable(&with_data(pcm_header(1, 8_000, bits / 8, bits))),
+                "{bits} bits"
+            );
+        }
+        assert!(
+            !playable(b"RIFF\x26\0\0\0WAVEfmt \x02\0\0\0\x01\0data\x02\0\0\0\0\0"),
+            "short format"
+        );
+        for header in [
+            pcm_header(0, 8_000, 2, 16),
+            pcm_header(1, 0, 2, 16),
+            pcm_header(1, 8_000, 0, 16),
+            pcm_header(1, 8_000, 2, 0),
+            pcm_header(1, 8_000, 2, 12),
+        ] {
+            assert!(!playable(&with_data(header)));
         }
     }
 
