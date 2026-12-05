@@ -16,6 +16,8 @@ pub struct Panel {
     pub failed: bool,
     /// The user's own sound file can be played.
     pub custom: bool,
+    /// The user's own file always plays at full volume.
+    pub full_volume: bool,
 }
 
 pub enum SettingsAction {
@@ -59,13 +61,19 @@ impl Settings {
 
     /// Reads the settings again, as they can be changed outside the app.
     pub fn open(&mut self) {
+        let custom = self
+            .custom_sound
+            .as_deref()
+            .is_some_and(platform::is_playable);
         self.panel = Some(Panel {
             autostart: self.autostart.as_ref().map(|it| it.is_enabled()),
             failed: false,
-            custom: self
-                .custom_sound
-                .as_deref()
-                .is_some_and(platform::is_playable),
+            custom,
+            full_volume: custom
+                && !self
+                    .custom_sound
+                    .as_deref()
+                    .is_some_and(platform::follows_volume),
         });
     }
 
@@ -137,6 +145,12 @@ impl Settings {
                     volume: Volume::new(percent.into()),
                     released: !slider.dragged(),
                 });
+            }
+            if sound == AlarmSound::CUSTOM && panel.custom && panel.full_volume {
+                ui.weak(
+                    "Este archivo suena siempre al 100 %. \
+                     El volumen solo se aplica a archivos WAV de 16 bits de hasta 16 MB.",
+                );
             }
 
             ui.separator();
@@ -215,11 +229,15 @@ mod tests {
     use super::*;
 
     /// Opens the panel with the user's own file expected at `path`.
-    fn offers_custom(path: Option<std::path::PathBuf>) -> bool {
+    fn open_panel(path: Option<std::path::PathBuf>) -> Panel {
         let mut settings = Settings::default();
         settings.set_custom_sound(path);
         settings.open();
-        settings.panel().unwrap().custom
+        settings.panel.unwrap()
+    }
+
+    fn offers_custom(path: Option<std::path::PathBuf>) -> bool {
+        open_panel(path).custom
     }
 
     #[test]
@@ -236,7 +254,17 @@ mod tests {
         )
         .unwrap();
         assert!(offers_custom(Some(file.clone())));
+        assert!(!open_panel(Some(file.clone())).full_volume);
+
+        std::fs::write(
+            &file,
+            b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\
+              \x01\0\x08\0data\x02\0\0\0\0\0",
+        )
+        .unwrap();
+        assert!(open_panel(Some(file.clone())).full_volume);
         std::fs::remove_file(&file).unwrap();
+        assert!(!open_panel(Some(file.clone())).full_volume);
 
         assert_eq!(sound_options(false).count(), 10);
         assert!(sound_options(false).all(|sound| sound != AlarmSound::CUSTOM));

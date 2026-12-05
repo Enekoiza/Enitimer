@@ -13,6 +13,8 @@ pub trait Sound {
 pub struct Alarm {
     sound: Box<dyn Sound>,
     playing: bool,
+    /// The volume the sound is playing at.
+    volume: Volume,
 }
 
 impl Alarm {
@@ -20,6 +22,7 @@ impl Alarm {
         Self {
             sound,
             playing: false,
+            volume: Volume::default(),
         }
     }
 
@@ -30,14 +33,21 @@ impl Alarm {
         }
     }
 
-    /// Plays while something is ringing and the PC is not locked.
+    /// Plays while something is ringing and the PC is not locked; a new volume
+    /// restarts it.
     pub fn update(&mut self, ringing: bool, locked: bool, sound: AlarmSound, volume: Volume) {
         let play = ringing && !locked;
+        if play && self.playing && volume != self.volume {
+            self.volume = volume;
+            self.sound.start(sound, volume);
+            return;
+        }
         if play == self.playing {
             return;
         }
         self.playing = play;
         if play {
+            self.volume = volume;
             self.sound.start(sound, volume);
         } else {
             self.sound.stop();
@@ -201,6 +211,29 @@ mod tests {
 
         alarm.update(true, false, AlarmSound::default(), Volume::new(40));
 
+        assert_eq!(*calls.borrow(), ["start at 40"]);
+    }
+
+    #[test]
+    fn volume_change_restarts_the_ringing_sound() {
+        let (mut alarm, calls) = alarm();
+        alarm.update(true, false, AlarmSound::default(), Volume::default());
+
+        alarm.update(true, false, AlarmSound::default(), Volume::new(40));
+        alarm.update(true, false, AlarmSound::default(), Volume::new(40));
+
+        assert_eq!(*calls.borrow(), ["start", "start at 40"]);
+    }
+
+    #[test]
+    fn volume_change_while_silent_does_nothing() {
+        let (mut alarm, calls) = alarm();
+
+        alarm.update(false, false, AlarmSound::default(), Volume::new(40));
+        alarm.update(true, true, AlarmSound::default(), Volume::new(40));
+        assert!(calls.borrow().is_empty());
+
+        alarm.update(true, false, AlarmSound::default(), Volume::new(40));
         assert_eq!(*calls.borrow(), ["start at 40"]);
     }
 

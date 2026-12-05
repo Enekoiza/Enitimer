@@ -15,6 +15,18 @@ use crate::domain::window::{AlarmSound, Volume};
 
 const FALLBACK_ALIAS: &str = "SystemExclamation";
 
+/// The `fmt ` tags that can hold PCM samples.
+const PCM: u16 = 1;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+/// The subformat of an extensible `fmt ` chunk holding PCM samples.
+const PCM_SUBFORMAT: [u8; 16] = [
+    0x01, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+];
+
+/// Larger files play from disk at full volume, as a loud alarm is better than
+/// none.
+const MAX_SCALED_SIZE: u64 = 16 * 1024 * 1024;
+
 /// What the alarm plays.
 #[derive(Debug, PartialEq, Eq)]
 enum Source {
@@ -49,6 +61,18 @@ pub fn is_playable(file: &Path) -> bool {
         .is_ok_and(|samples| samples.is_some())
 }
 
+/// Whether `file` can be played below full volume.
+pub fn follows_volume(file: &Path) -> bool {
+    File::open(file)
+        .and_then(|file| {
+            if file.metadata()?.len() > MAX_SCALED_SIZE {
+                return Ok(false);
+            }
+            Ok(samples_of(file)?.is_some_and(|samples| samples.bits == 16))
+        })
+        .unwrap_or(false)
+}
+
 /// Where the samples of a PCM WAV file are.
 struct Samples {
     bits: u16,
@@ -56,10 +80,37 @@ struct Samples {
     length: u32,
 }
 
+/// The sample size of a PCM format, `None` if it is not one that can be played.
+/// `format` holds the first 16 or 40 bytes of the `fmt ` chunk.
+fn pcm_bits(format: &[u8]) -> Option<u16> {
+    let short = |at: usize| u16::from_le_bytes([format[at], format[at + 1]]);
+    let long = |at: usize| u32::from(short(at)) | u32::from(short(at + 2)) << 16;
+
+    let kind = short(0);
+    let channels = short(2);
+    let rate = long(4);
+    let byte_rate = long(8);
+    let block_align = short(12);
+    let bits = short(14);
+
+    let consistent = channels > 0
+        && rate > 0
+        && matches!(bits, 8 | 16 | 24 | 32)
+        && u32::from(block_align) == u32::from(channels) * u32::from(bits) / 8
+        && u64::from(byte_rate) == u64::from(rate) * u64::from(block_align);
+    let pcm = kind == PCM
+        || (kind == WAVE_FORMAT_EXTENSIBLE
+            && format.len() >= 40
+            // The size of the extension, the valid bits and the speaker mask.
+            && short(16) >= 22
+            && (1..=bits).contains(&short(18))
+            && (long(20) == 0 || long(20).count_ones() == u32::from(channels))
+            && format[24..40] == PCM_SUBFORMAT);
+    (consistent && pcm).then_some(bits)
+}
+
 /// `None` if `wav` is not a whole PCM WAV file.
 fn samples_of(mut wav: impl Read + Seek) -> io::Result<Option<Samples>> {
-    const PCM: u16 = 1;
-
     let end = wav.seek(SeekFrom::End(0))?;
     wav.rewind()?;
     let mut header = [0; 12];
@@ -80,23 +131,15 @@ fn samples_of(mut wav: impl Read + Seek) -> io::Result<Option<Samples>> {
             b"fmt " => {
                 // PlaySound needs at least the common PCM format: tag, channels, rate,
                 // byte rate, block align and sample size. A shorter chunk, or one with
-                // fields Windows rejects, leaves nothing that can be played.
+                // fields Windows rejects or that do not agree, leaves nothing that can
+                // be played. An extensible one counts only with a PCM subformat.
                 bits = None;
                 if size >= 16 {
-                    let mut format = [0; 16];
-                    wav.read_exact(&mut format)?;
-                    skip -= 16;
-                    let kind = u16::from_le_bytes([format[0], format[1]]);
-                    let channels = u16::from_le_bytes([format[2], format[3]]);
-                    let rate = u32::from_le_bytes([format[4], format[5], format[6], format[7]]);
-                    let block_align = u16::from_le_bytes([format[12], format[13]]);
-                    let size_of_sample = u16::from_le_bytes([format[14], format[15]]);
-                    bits = (kind == PCM
-                        && channels > 0
-                        && rate > 0
-                        && block_align > 0
-                        && matches!(size_of_sample, 8 | 16 | 24 | 32))
-                    .then_some(size_of_sample);
+                    let known = if size >= 40 { 40 } else { 16 };
+                    let mut format = [0u8; 40];
+                    wav.read_exact(&mut format[..known])?;
+                    skip -= known as i64;
+                    bits = pcm_bits(&format[..known]);
                 }
             }
             b"data" => {
@@ -114,24 +157,36 @@ fn samples_of(mut wav: impl Read + Seek) -> io::Result<Option<Samples>> {
     }
 }
 
-/// `wav` with its samples brought down to `volume`. `None` if it is not 16-bit
-/// PCM, so that it has to be played as it is.
-fn scaled(wav: &[u8], volume: Volume) -> Option<Vec<u8>> {
-    let samples = samples_of(Cursor::new(wav)).ok().flatten()?;
+/// `wav` with its samples brought down to `volume`, changed in place. `None` if
+/// it is not 16-bit PCM, so that it has to be played as it is.
+fn scaled(mut wav: Vec<u8>, volume: Volume) -> Option<Vec<u8>> {
+    let samples = samples_of(Cursor::new(&wav)).ok().flatten()?;
     if samples.bits != 16 {
         return None;
     }
     let start = usize::try_from(samples.start).ok()?;
     let length = usize::try_from(samples.length).ok()?;
-    let mut quiet = wav.to_vec();
-    let data = quiet.get_mut(start..start.checked_add(length)?)?;
+    let data = wav.get_mut(start..start.checked_add(length)?)?;
     for sample in data.as_chunks_mut::<2>().0 {
         let value = i32::from(i16::from_le_bytes(*sample));
         // Never louder than the original, so it still fits.
         let value = (value * i32::from(volume.get()) / i32::from(Volume::MAX)) as i16;
         *sample = value.to_le_bytes();
     }
-    Some(quiet)
+    Some(wav)
+}
+
+/// The contents of `path`, `None` if it cannot be read or holds more than
+/// `limit` bytes.
+fn read_up_to(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    // The file may have grown since its size was read.
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 fn file_name(sound: AlarmSound) -> String {
@@ -155,11 +210,12 @@ fn play(source: &Source, mode: u32) -> bool {
 
 /// What to play from memory instead of `source` to be heard at `volume`.
 /// `None` to play `source` as it is: at full volume, or when it cannot be
-/// brought down, as a loud alarm is better than none.
+/// brought down or is larger than `MAX_SCALED_SIZE`, as a loud alarm is better
+/// than none.
 fn attenuated(source: &Source, volume: Volume) -> Option<Vec<u8>> {
     match source {
         Source::File(path) if volume.get() < Volume::MAX => {
-            scaled(&std::fs::read(path).ok()?, volume)
+            scaled(read_up_to(path, MAX_SCALED_SIZE)?, volume)
         }
         _ => None,
     }
@@ -223,6 +279,8 @@ impl Sound for SystemSound {
 
     fn stop(&mut self) {
         silence();
+        // Safe to free: Windows has stopped reading it.
+        self.buffer = Vec::new();
     }
 }
 
@@ -409,10 +467,10 @@ mod tests {
         let file = sixteen(&[1_000, -1_000, i16::MAX, i16::MIN, 0]);
 
         assert_eq!(
-            scaled(&file, Volume::new(50)),
+            scaled(file.clone(), Volume::new(50)),
             Some(sixteen(&[500, -500, 16_383, -16_384, 0]))
         );
-        assert_eq!(scaled(&file, Volume::default()), Some(file.clone()));
+        assert_eq!(scaled(file.clone(), Volume::default()), Some(file.clone()));
     }
 
     #[test]
@@ -420,7 +478,7 @@ mod tests {
         let mut file = sixteen(&[1_000]);
         file.extend(b"LIST\x02\0\0\0ab");
 
-        let quiet = scaled(&file, Volume::new(10)).unwrap();
+        let quiet = scaled(file.clone(), Volume::new(10)).unwrap();
 
         assert_eq!(quiet[..44], file[..44]);
         assert_eq!(quiet[44..46], 100_i16.to_le_bytes());
@@ -438,7 +496,7 @@ mod tests {
             b"not a sound at all".to_vec(),
             Vec::new(),
         ] {
-            assert_eq!(scaled(&file, Volume::new(50)), None);
+            assert_eq!(scaled(file, Volume::new(50)), None);
         }
     }
 
@@ -466,9 +524,71 @@ mod tests {
             pcm_header(1, 8_000, 0, 16),
             pcm_header(1, 8_000, 2, 0),
             pcm_header(1, 8_000, 2, 12),
+            pcm_header(2, 8_000, 2, 16),
+            pcm_header(u16::MAX, 8_000, u16::MAX, 32),
         ] {
             assert!(!playable(&with_data(header)));
         }
+        let mut wrong_byte_rate = pcm_header(1, 8_000, 2, 16);
+        wrong_byte_rate[28..32].copy_from_slice(&15_999_u32.to_le_bytes());
+        assert!(!playable(&with_data(wrong_byte_rate)), "byte rate");
+        assert!(playable(&with_data(pcm_header(2, 8_000, 4, 16))), "stereo");
+    }
+
+    /// A mono 8 kHz file with an extensible `fmt ` chunk and a little data.
+    fn extensible(bits: u16, valid: u16, mask: u32, subformat: [u8; 16]) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x28\0\0\0".to_vec();
+        bytes.extend(WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
+        bytes.extend(1_u16.to_le_bytes());
+        bytes.extend(8_000_u32.to_le_bytes());
+        bytes.extend((8_000 * u32::from(bits / 8)).to_le_bytes());
+        bytes.extend((bits / 8).to_le_bytes());
+        bytes.extend(bits.to_le_bytes());
+        bytes.extend(22_u16.to_le_bytes());
+        bytes.extend(valid.to_le_bytes());
+        bytes.extend(mask.to_le_bytes());
+        bytes.extend(subformat);
+        bytes.extend(b"data\x02\0\0\0\0\0");
+        bytes
+    }
+
+    #[test]
+    fn extensible_pcm_is_playable() {
+        let playable = |bytes: &[u8]| samples_of(Cursor::new(bytes)).ok().flatten().is_some();
+
+        for (bits, valid, mask) in [(16, 16, 4), (24, 24, 0), (32, 24, 4)] {
+            assert!(
+                playable(&extensible(bits, valid, mask, PCM_SUBFORMAT)),
+                "{bits} bits"
+            );
+        }
+
+        let mut float = PCM_SUBFORMAT;
+        float[0] = 0x03;
+        let mut no_extension = extensible(16, 16, 4, PCM_SUBFORMAT);
+        no_extension[36..38].copy_from_slice(&0_u16.to_le_bytes());
+        let mut short_chunk = pcm_header(1, 8_000, 2, 16);
+        short_chunk[20..22].copy_from_slice(&WAVE_FORMAT_EXTENSIBLE.to_le_bytes());
+        short_chunk.extend(b"data\x02\0\0\0\0\0");
+        for file in [
+            extensible(16, 16, 4, float),
+            extensible(16, 0, 4, PCM_SUBFORMAT),
+            extensible(16, 17, 4, PCM_SUBFORMAT),
+            extensible(16, 16, 0b11, PCM_SUBFORMAT),
+            no_extension,
+            short_chunk,
+        ] {
+            assert!(!playable(&file));
+        }
+    }
+
+    #[test]
+    fn scales_16_bit_extensible() {
+        let file = extensible(16, 16, 4, PCM_SUBFORMAT);
+
+        let quiet = scaled(file.clone(), Volume::new(50)).unwrap();
+
+        assert_eq!(quiet[..68], file[..68]);
     }
 
     /// A sound file holding `contents`, in a folder of its own.
@@ -505,6 +625,36 @@ mod tests {
         for source in [source, missing, Source::SystemAlias] {
             assert_eq!(attenuated(&source, Volume::new(30)), None);
         }
+
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn read_up_to_refuses_larger_files() {
+        let (folder, _) = sound_file("read-limit", &[7; 10]);
+        let file = folder.join("sound.wav");
+
+        assert_eq!(read_up_to(&file, 9), None);
+        assert_eq!(read_up_to(&file, 10), Some(vec![7; 10]));
+
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn follows_volume_only_for_16_bit() {
+        let (folder, _) = sound_file("volume-follows", &sixteen(&[1_000]));
+        let file = folder.join("sound.wav");
+        assert!(follows_volume(&file));
+
+        for bytes in [
+            samples(8, &[1, 2]),
+            samples(24, &[1, 2, 3]),
+            b"not a sound at all".to_vec(),
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            assert!(!follows_volume(&file));
+        }
+        assert!(!follows_volume(&folder.join("missing.wav")));
 
         std::fs::remove_dir_all(&folder).unwrap();
     }
