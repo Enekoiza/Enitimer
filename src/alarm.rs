@@ -13,8 +13,6 @@ pub trait Sound {
 pub struct Alarm {
     sound: Box<dyn Sound>,
     playing: bool,
-    /// The volume the sound is playing at.
-    volume: Volume,
 }
 
 impl Alarm {
@@ -22,7 +20,6 @@ impl Alarm {
         Self {
             sound,
             playing: false,
-            volume: Volume::default(),
         }
     }
 
@@ -33,21 +30,16 @@ impl Alarm {
         }
     }
 
-    /// Plays while something is ringing and the PC is not locked; a new volume
-    /// restarts it.
+    /// Plays while something is ringing and the PC is not locked. The sound and
+    /// volume are read when it starts; the settings that change them are only
+    /// shown while nothing rings (see `mode::view` and `App::draw`).
     pub fn update(&mut self, ringing: bool, locked: bool, sound: AlarmSound, volume: Volume) {
         let play = ringing && !locked;
-        if play && self.playing && volume != self.volume {
-            self.volume = volume;
-            self.sound.start(sound, volume);
-            return;
-        }
         if play == self.playing {
             return;
         }
         self.playing = play;
         if play {
-            self.volume = volume;
             self.sound.start(sound, volume);
         } else {
             self.sound.stop();
@@ -215,14 +207,14 @@ mod tests {
     }
 
     #[test]
-    fn volume_change_restarts_the_ringing_sound() {
+    fn keeps_ringing_through_a_volume_change() {
         let (mut alarm, calls) = alarm();
         alarm.update(true, false, AlarmSound::default(), Volume::default());
 
         alarm.update(true, false, AlarmSound::default(), Volume::new(40));
         alarm.update(true, false, AlarmSound::default(), Volume::new(40));
 
-        assert_eq!(*calls.borrow(), ["start", "start at 40"]);
+        assert_eq!(*calls.borrow(), ["start"]);
     }
 
     #[test]
