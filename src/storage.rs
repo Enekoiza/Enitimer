@@ -13,7 +13,7 @@ use crate::domain::countdown::{Countdown, Kind, Now};
 use crate::domain::list::Countdowns;
 use crate::domain::repeat::Repeat;
 use crate::domain::window::{
-    AlarmSound, Mode, NormalPlacement, Position, Preferences, SnoozeMinutes,
+    AlarmSound, Mode, NormalPlacement, Position, Preferences, SnoozeMinutes, Volume,
 };
 
 const VERSION: u32 = 1;
@@ -45,6 +45,8 @@ struct WindowRecord {
     snooze_minutes: Option<u32>,
     /// Missing in v1.0 files.
     alarm_sound: Option<u32>,
+    /// Missing in v1.2 files.
+    volume: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,9 +60,13 @@ struct Record {
     /// Missing in files from before alarms existed.
     #[serde(default)]
     fired: Option<bool>,
-    /// Only while paused.
+    /// Only while paused or stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remaining_secs: Option<u64>,
+    /// A stopped timer, stored as paused with its whole duration left so that
+    /// older versions can still read the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopped: bool,
     /// Only while snoozed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snoozed_until: Option<Timestamp>,
@@ -239,6 +245,9 @@ fn countdown(record: Record, now: Now) -> Result<Countdown, LoadWarning> {
             return Err(LoadWarning::Corrupt);
         };
         countdown.restore_paused(Duration::from_secs(left));
+        if record.stopped {
+            countdown.restore_stopped();
+        }
     } else if let Some(until) = record.snoozed_until {
         countdown.restore_snooze(until, now);
     }
@@ -279,6 +288,7 @@ fn preferences(record: WindowRecord) -> Preferences {
         sound: record
             .alarm_sound
             .map_or_else(AlarmSound::default, AlarmSound::new),
+        volume: record.volume.map_or_else(Volume::default, Volume::new),
     }
 }
 
@@ -299,6 +309,7 @@ fn window_record(window: &Preferences) -> WindowRecord {
         widget_pixels_per_point: widget.and_then(|position| position.pixels_per_point),
         snooze_minutes: Some(window.snooze.get()),
         alarm_sound: Some(window.sound.get().into()),
+        volume: Some(window.volume.get().into()),
     }
 }
 
@@ -314,18 +325,19 @@ fn record(countdown: &Countdown) -> Record {
         },
         state: if countdown.is_finished() {
             State::Finished
-        } else if countdown.is_paused() {
+        } else if countdown.is_paused() || countdown.is_stopped() {
             State::Paused
         } else {
             State::Running
         },
         target_utc: countdown.target_utc(),
         fired: Some(countdown.is_fired()),
-        remaining_secs: countdown.is_paused().then(|| {
+        remaining_secs: (countdown.is_paused() || countdown.is_stopped()).then(|| {
             // Rounded up, so that a paused timer never comes back at zero.
             let left = countdown.remaining(Now::read());
             left.as_secs() + u64::from(left.subsec_nanos() > 0)
         }),
+        stopped: countdown.is_stopped(),
         snoozed_until: countdown.snoozed_until(),
         repeat: match countdown.repeat() {
             Repeat::Never => None,
@@ -344,7 +356,9 @@ pub mod tests {
     use super::*;
     use crate::domain::countdown::Countdown;
     use crate::domain::list::Spec;
-    use crate::domain::window::{AlarmSound, Mode, NormalPlacement, Position, SnoozeMinutes};
+    use crate::domain::window::{
+        AlarmSound, Mode, NormalPlacement, Position, SnoozeMinutes, Volume,
+    };
 
     /// A directory of its own for each test, removed on drop.
     pub struct TempDir(PathBuf);
@@ -610,6 +624,7 @@ pub mod tests {
             widget: Some(Position::new([1500.0, 40.0], 2.0)),
             snooze: SnoozeMinutes::default(),
             sound: AlarmSound::default(),
+            volume: Volume::default(),
         };
 
         storage.save(&sample(start()), &prefs).unwrap();
@@ -819,6 +834,7 @@ pub mod tests {
         let storage = Storage::new(dir.file());
         let window = Preferences {
             sound: AlarmSound::new(6),
+            volume: Volume::default(),
             ..Preferences::default()
         };
 
@@ -945,5 +961,103 @@ pub mod tests {
         let loaded = storage.load(now).countdowns;
 
         assert_eq!(loaded.get(1).unwrap().anchor(), Some(written));
+    }
+
+    fn stopped_list(now: Now) -> Countdowns {
+        let mut list = sample(now);
+        assert!(list.stop(1));
+        list
+    }
+
+    #[test]
+    fn stopped_timer_round_trips() {
+        let dir = TempDir::new("stopped-round-trip");
+        let storage = Storage::new(dir.file());
+        let start = start();
+        storage
+            .save(&stopped_list(start), &Preferences::default())
+            .unwrap();
+
+        let loaded = storage.load(later(start, 60));
+
+        let timer = loaded.countdowns.get(1).unwrap();
+        assert!(timer.is_stopped());
+        assert!(!timer.is_paused());
+        assert_eq!(timer.remaining(later(start, 60)), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn stopped_is_written_as_paused() {
+        let dir = TempDir::new("stopped-as-paused");
+        let storage = Storage::new(dir.file());
+        storage
+            .save(&stopped_list(start()), &Preferences::default())
+            .unwrap();
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.file()).unwrap()).unwrap();
+
+        // Older versions know nothing of `stopped` and show a paused timer.
+        let timer = &json["countdowns"][0];
+        assert_eq!(timer["state"], "paused");
+        assert_eq!(timer["remaining_secs"], 600);
+        assert_eq!(timer["stopped"], true);
+        assert!(json["countdowns"][1].get("stopped").is_none());
+    }
+
+    #[test]
+    fn stopped_with_a_past_target_does_not_ring() {
+        let dir = TempDir::new("stopped-past-target");
+        let storage = Storage::new(dir.file());
+        let start = start();
+        storage
+            .save(&stopped_list(start), &Preferences::default())
+            .unwrap();
+
+        let mut loaded = storage.load(later(start, 7_200));
+
+        assert!(loaded.countdowns.ringing().is_empty());
+        let expired = loaded.countdowns.poll_expired(later(start, 7_200));
+        assert!(!expired.contains(&1));
+        assert!(loaded.countdowns.get(1).unwrap().is_stopped());
+    }
+
+    #[test]
+    fn custom_sound_round_trips() {
+        let dir = TempDir::new("custom-sound");
+        let storage = Storage::new(dir.file());
+        let window = Preferences {
+            sound: AlarmSound::CUSTOM,
+            ..Preferences::default()
+        };
+
+        storage.save(&Countdowns::default(), &window).unwrap();
+
+        assert_eq!(storage.load(start()).window.sound, AlarmSound::CUSTOM);
+    }
+
+    #[test]
+    fn volume_round_trips() {
+        let dir = TempDir::new("volume");
+        let storage = Storage::new(dir.file());
+        let window = Preferences {
+            volume: Volume::new(40),
+            ..Preferences::default()
+        };
+
+        storage.save(&Countdowns::default(), &window).unwrap();
+
+        assert_eq!(storage.load(start()).window.volume, Volume::new(40));
+    }
+
+    #[test]
+    fn missing_volume_loads_full() {
+        let dir = TempDir::new("volume-missing");
+        fs::write(dir.file(), r#"{"version":1,"countdowns":[],"window":{}}"#).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert_eq!(loaded.warning, None);
+        assert_eq!(loaded.window.volume, Volume::default());
     }
 }

@@ -7,7 +7,7 @@ use jiff::tz::TimeZone;
 use crate::domain::countdown::{Countdown, Now};
 use crate::domain::draft::{Draft, DraftError};
 use crate::domain::list::Countdowns;
-use crate::domain::window::{AlarmSound, Mode, Preferences, SnoozeMinutes};
+use crate::domain::window::{AlarmSound, Mode, Preferences, SnoozeMinutes, Volume};
 use crate::storage::{LoadWarning, Storage};
 
 pub struct AppState {
@@ -132,6 +132,12 @@ impl AppState {
         }
     }
 
+    pub fn stop(&mut self, id: u64) {
+        if self.countdowns.stop(id) {
+            self.save();
+        }
+    }
+
     /// Kept in memory; written with the next change, such as snoozing.
     pub fn set_snooze_minutes(&mut self, minutes: SnoozeMinutes) {
         self.window.snooze = minutes;
@@ -142,6 +148,15 @@ impl AppState {
             self.window.sound = sound;
             self.save();
         }
+    }
+
+    /// Kept in memory; `save_volume` writes it once the slider is released.
+    pub fn set_volume(&mut self, volume: Volume) {
+        self.window.volume = volume;
+    }
+
+    pub fn save_volume(&mut self) {
+        self.save();
     }
 
     /// Snoozes every pending alarm.
@@ -450,5 +465,48 @@ mod tests {
             countdown.target_utc(),
             expired.utc + Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn stop_is_saved() {
+        let dir = TempDir::new("stop-is-saved");
+        let now = Now {
+            mono: Instant::now(),
+            utc: "2026-01-01T10:00:00Z".parse().unwrap(),
+        };
+        let mut state = AppState::load(Some(dir.file()), now);
+        let draft = Draft::Timer {
+            name: "Pasta".into(),
+            hours: 0,
+            minutes: 1,
+            seconds: 0,
+            repeat: Repeat::Never,
+        };
+        state.create(&draft, now, &TimeZone::UTC).unwrap();
+
+        state.stop(1);
+
+        let reloaded = AppState::load(Some(dir.file()), now);
+        assert!(reloaded.countdowns().get(1).unwrap().is_stopped());
+    }
+
+    #[test]
+    fn volume_is_saved_when_released() {
+        let dir = TempDir::new("volume-released");
+        let now = Now {
+            mono: Instant::now(),
+            utc: "2026-01-01T10:00:00Z".parse().unwrap(),
+        };
+        let stored = || AppState::load(Some(dir.file()), now).window().volume.get();
+        let mut state = AppState::load(Some(dir.file()), now);
+        state.save_window();
+
+        // While the slider is being dragged.
+        state.set_volume(crate::domain::window::Volume::new(40));
+        assert_eq!(state.window().volume.get(), 40);
+        assert_eq!(stored(), 100);
+
+        state.save_volume();
+        assert_eq!(stored(), 40);
     }
 }

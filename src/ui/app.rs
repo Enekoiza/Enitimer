@@ -9,8 +9,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Button, ComboBox, DragValue, Id, Key, Layout, Modal, Pos2, Rect, RichText,
-    ScrollArea, TextEdit, UserAttentionType, ViewportCommand,
+    self, Align, Button, ComboBox, Id, Key, Layout, Modal, Pos2, Rect, RichText, ScrollArea,
+    TextEdit, UserAttentionType, ViewportCommand,
 };
 use jiff::tz::TimeZone;
 
@@ -22,22 +22,26 @@ use crate::platform::{self, ShellEvent, Tray};
 use crate::scheduler::Scheduler;
 use crate::storage::Storage;
 use crate::ui::alert::{self, AlertAction};
-use crate::ui::editor::Editor;
+use crate::ui::editor::{Editor, Field};
 use crate::ui::mode::{self, Settle, View};
 use crate::ui::remaining_text;
 use crate::ui::settings::{Settings, SettingsAction};
 use crate::ui::state::AppState;
+use crate::ui::wheel;
 use crate::ui::widget::{self, WidgetAction};
 use crate::update::{Status, Updater};
 
 /// How often the session lock is checked while an alarm is pending.
 const ALARM_POLL: Duration = Duration::from_secs(1);
+/// The user's own alarm sound, in the data folder.
+const CUSTOM_SOUND_FILE: &str = "alarm.wav";
 /// After changing view the window still reports its old shape for a moment.
 const RESHAPE_GRACE: Duration = Duration::from_millis(500);
 
 enum Action {
     Pause(u64),
     Resume(u64),
+    Stop(u64),
     Restart(u64),
     Edit(u64),
     Delete(u64),
@@ -99,10 +103,11 @@ impl App {
         let tray = Tray::new(on_event);
 
         let waker = ctx.clone();
+        let custom_sound = custom_sound_path(Storage::default_path());
         let mut app = Self::with(
             AppState::load(Storage::default_path(), Now::read()),
             Scheduler::spawn(move || waker.request_repaint()),
-            Alarm::new(Box::new(platform::SystemSound)),
+            Alarm::new(Box::new(platform::SystemSound::new(custom_sound.clone()))),
             Notices::new(Box::new(platform::Toasts::new())),
             Box::new(platform::is_session_locked),
             TimeZone::system(),
@@ -116,10 +121,16 @@ impl App {
             platform::RunKey::current()
                 .map(|run_key| Box::new(run_key) as Box<dyn platform::Autostart>),
         );
+        app.offer_custom_sound(custom_sound);
         app.autostarted = autostarted;
         app.has_tray = tray.is_some();
         app.tray = tray;
         app
+    }
+
+    /// Lets the settings offer the user's own sound, expected at `path`.
+    fn offer_custom_sound(&mut self, path: Option<PathBuf>) {
+        self.settings.set_custom_sound(path);
     }
 
     fn with(
@@ -264,8 +275,9 @@ impl App {
         }
 
         let locked = ringing && (self.is_locked)();
+        let window = self.state.window();
         self.alarm
-            .update(ringing, locked, self.state.window().sound);
+            .update(ringing, locked, window.sound, window.volume);
         let pending: Vec<(u64, &str)> = self
             .state
             .countdowns()
@@ -398,7 +410,7 @@ impl App {
             .countdowns()
             .items()
             .iter()
-            .filter(|countdown| !countdown.is_finished() && !countdown.is_paused())
+            .filter(|countdown| countdown.is_counting())
             .map(|countdown| until_next_second(countdown.remaining(now)))
             .min()
     }
@@ -429,8 +441,12 @@ impl App {
 
         self.form(&ctx);
         self.delete_confirmation(&ctx);
-        let sound = self.state.window().sound;
-        if let Some(action) = self.settings.show(&ctx, sound, self.update_status()) {
+        let window = self.state.window();
+        let status = self.update_status();
+        if let Some(action) = self
+            .settings
+            .show(&ctx, window.sound, window.volume, status)
+        {
             self.on_settings(action);
             ctx.request_repaint();
         }
@@ -440,7 +456,16 @@ impl App {
         match action {
             SettingsAction::Autostart(enabled) => self.settings.set_autostart(enabled),
             SettingsAction::Sound(sound) => self.state.set_sound(sound),
-            SettingsAction::Preview => self.alarm.preview(self.state.window().sound),
+            SettingsAction::Preview => {
+                let window = self.state.window();
+                self.alarm.preview(window.sound, window.volume);
+            }
+            SettingsAction::Volume { volume, released } => {
+                self.state.set_volume(volume);
+                if released {
+                    self.state.save_volume();
+                }
+            }
             SettingsAction::CheckUpdate => {
                 if let Some(updater) = &mut self.updater {
                     let repaint = self.repaint.clone();
@@ -483,6 +508,7 @@ impl App {
         match action {
             Some(Action::Pause(id)) => self.state.pause(id, now),
             Some(Action::Resume(id)) => self.state.resume(id, now),
+            Some(Action::Stop(id)) => self.state.stop(id),
             Some(Action::Restart(id)) => self.state.restart(id, now),
             Some(Action::Edit(id)) => {
                 self.editor = self
@@ -496,7 +522,17 @@ impl App {
         }
     }
 
+    /// Whether the form edits a timer whose duration cannot change now.
+    fn editor_duration_locked(&self) -> bool {
+        self.editor
+            .as_ref()
+            .and_then(|editor| editor.id)
+            .and_then(|id| self.state.countdowns().get(id))
+            .is_some_and(Countdown::duration_locked)
+    }
+
     fn form(&mut self, ctx: &egui::Context) {
+        let locked = self.editor_duration_locked();
         let Some(editor) = &mut self.editor else {
             return;
         };
@@ -534,17 +570,17 @@ impl App {
             if editor.is_date {
                 ui.label("Fecha (día / mes / año)");
                 ui.horizontal(|ui| {
-                    ui.add(DragValue::new(&mut editor.day).range(1..=31));
+                    wheel::number(ui, editor, Field::Day);
                     ui.label("/");
-                    ui.add(DragValue::new(&mut editor.month).range(1..=12));
+                    wheel::number(ui, editor, Field::Month);
                     ui.label("/");
-                    ui.add(DragValue::new(&mut editor.year).range(1970..=9999));
+                    wheel::number(ui, editor, Field::Year);
                 });
                 ui.label("Hora");
                 ui.horizontal(|ui| {
-                    ui.add(DragValue::new(&mut editor.hour).range(0..=23));
+                    wheel::number(ui, editor, Field::Hour);
                     ui.label(":");
-                    ui.add(DragValue::new(&mut editor.minute).range(0..=59));
+                    wheel::number(ui, editor, Field::Minute);
                 });
                 ui.label("Repetición");
                 ComboBox::from_id_salt("repeat")
@@ -560,23 +596,16 @@ impl App {
                     });
             } else {
                 ui.label("Duración");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        DragValue::new(&mut editor.hours)
-                            .range(0..=999)
-                            .suffix(" h"),
-                    );
-                    ui.add(
-                        DragValue::new(&mut editor.minutes)
-                            .range(0..=59)
-                            .suffix(" min"),
-                    );
-                    ui.add(
-                        DragValue::new(&mut editor.seconds)
-                            .range(0..=59)
-                            .suffix(" s"),
-                    );
+                ui.add_enabled_ui(!locked, |ui| {
+                    ui.horizontal(|ui| {
+                        wheel::number(ui, editor, Field::Hours);
+                        wheel::number(ui, editor, Field::Minutes);
+                        wheel::number(ui, editor, Field::Seconds);
+                    });
                 });
+                if locked {
+                    ui.weak("Pulsa «Parar» para poder cambiar la duración.");
+                }
                 ui.checkbox(&mut editor.timer_repeats, "Repetir al detener");
             }
 
@@ -703,22 +732,59 @@ fn row(ui: &mut egui::Ui, countdown: &Countdown, now: Now, action: &mut Option<A
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerButton {
+    Pause,
+    Resume,
+    /// Runs a stopped timer.
+    Start,
+    Stop,
+    Restart,
+}
+
+/// The buttons a timer offers in its current state.
+fn timer_buttons(countdown: &Countdown) -> &'static [TimerButton] {
+    use TimerButton::{Pause, Restart, Resume, Start, Stop};
+
+    if countdown.is_stopped() {
+        &[Start]
+    } else if countdown.is_paused() {
+        &[Resume, Stop, Restart]
+    } else if countdown.snoozed_until().is_some() {
+        &[Stop, Restart]
+    } else if countdown.is_finished() {
+        &[Restart]
+    } else {
+        &[Pause, Stop, Restart]
+    }
+}
+
 fn timer_controls(ui: &mut egui::Ui, countdown: &Countdown, action: &mut Option<Action>) {
+    let id = countdown.id();
     ui.horizontal(|ui| {
-        if countdown.is_paused() {
-            if ui.button("Reanudar").clicked() {
-                *action = Some(Action::Resume(countdown.id()));
+        for &button in timer_buttons(countdown) {
+            let (label, chosen) = match button {
+                TimerButton::Pause => ("Pausar", Action::Pause(id)),
+                TimerButton::Resume => ("Reanudar", Action::Resume(id)),
+                TimerButton::Start => ("Iniciar", Action::Restart(id)),
+                TimerButton::Stop => ("Parar", Action::Stop(id)),
+                TimerButton::Restart => ("Reiniciar", Action::Restart(id)),
+            };
+            if ui.button(label).clicked() {
+                *action = Some(chosen);
             }
-        } else if !countdown.is_finished() && ui.button("Pausar").clicked() {
-            *action = Some(Action::Pause(countdown.id()));
         }
-        if ui.button("Reiniciar").clicked() {
-            *action = Some(Action::Restart(countdown.id()));
-        }
-        if countdown.is_paused() {
+        if countdown.is_stopped() {
+            ui.weak("Parado");
+        } else if countdown.is_paused() {
             ui.weak("En pausa");
         }
     });
+}
+
+/// Where the user's own alarm sound goes: next to the data file.
+fn custom_sound_path(data: Option<PathBuf>) -> Option<PathBuf> {
+    data.map(|data| data.with_file_name(CUSTOM_SOUND_FILE))
 }
 
 /// The option offered for a date.
@@ -770,7 +836,7 @@ mod tests {
     use super::*;
     use crate::alarm::{Notifier, Sound};
     use crate::domain::draft::Draft;
-    use crate::domain::window::AlarmSound;
+    use crate::domain::window::{AlarmSound, Volume};
     use crate::platform::Autostart;
     use crate::update::UpdateError;
     use crate::update::fake::{FakeSource, INSTALLED_AT, NEW_EXE, finish};
@@ -778,7 +844,7 @@ mod tests {
     struct Recorder(Rc<RefCell<Vec<&'static str>>>);
 
     impl Sound for Recorder {
-        fn start(&mut self, _sound: AlarmSound) {
+        fn start(&mut self, _sound: AlarmSound, _volume: Volume) {
             self.0.borrow_mut().push("start");
         }
 
@@ -786,9 +852,10 @@ mod tests {
             self.0.borrow_mut().push("stop");
         }
 
-        fn preview(&mut self, sound: AlarmSound) {
-            self.0.borrow_mut().push(match sound.get() {
-                3 => "preview 3",
+        fn preview(&mut self, sound: AlarmSound, volume: Volume) {
+            self.0.borrow_mut().push(match (sound.get(), volume.get()) {
+                (3, 100) => "preview 3",
+                (3, 40) => "preview 3 at 40",
                 _ => "preview other",
             });
         }
@@ -1538,5 +1605,83 @@ mod tests {
 
         let (able, _source) = app_with_updater(FakeSource::offering("1.2.0"));
         assert_eq!(able.update_status(), Some(Status::Idle));
+    }
+
+    #[test]
+    fn buttons_match_the_timer_state() {
+        use TimerButton::{Pause, Restart, Resume, Start, Stop};
+
+        let now = Now::read();
+        let minute = Duration::from_secs(60);
+        let running = Countdown::timer(1, "Pasta".into(), minute, now);
+        let mut paused = running.clone();
+        paused.pause(now);
+        let mut stopped = running.clone();
+        stopped.stop();
+        let mut finished = running.clone();
+        finished.poll_expired(later(now, 60));
+        let mut snoozed = finished.clone();
+        snoozed.snooze(later(now, 60), minute);
+        finished.dismiss(later(now, 60), &TimeZone::UTC);
+
+        assert_eq!(timer_buttons(&running), [Pause, Stop, Restart]);
+        assert_eq!(timer_buttons(&paused), [Resume, Stop, Restart]);
+        assert_eq!(timer_buttons(&snoozed), [Stop, Restart]);
+        assert_eq!(timer_buttons(&stopped), [Start]);
+        assert_eq!(timer_buttons(&finished), [Restart]);
+    }
+
+    #[test]
+    fn form_knows_when_the_duration_is_locked() {
+        let now = Now::read();
+        let mut app = app();
+        assert!(!app.editor_duration_locked(), "no form");
+
+        app.editor = Some(Editor::new(now.utc, &app.zone));
+        assert!(!app.editor_duration_locked(), "new countdown");
+
+        add_minute_timer(&mut app, now);
+        let countdown = app.state.countdowns().get(1).unwrap();
+        app.editor = Some(Editor::edit(countdown, &app.zone));
+        assert!(app.editor_duration_locked(), "running");
+
+        // The state may change while the form is open.
+        app.state.stop(1);
+        assert!(!app.editor_duration_locked(), "stopped");
+    }
+
+    #[test]
+    fn settings_offer_the_sound_in_the_data_folder() {
+        let dir = crate::storage::tests::TempDir::new("sound-in-data-folder");
+        let sound = dir.file().with_file_name("alarm.wav");
+        assert_eq!(custom_sound_path(Some(dir.file())), Some(sound.clone()));
+        assert_eq!(custom_sound_path(None), None);
+        std::fs::write(
+            &sound,
+            b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\
+              \x02\0\x10\0data\x02\0\0\0\0\0",
+        )
+        .unwrap();
+
+        let mut app = app();
+        app.offer_custom_sound(custom_sound_path(Some(dir.file())));
+        app.settings.open();
+
+        assert!(app.settings.panel().unwrap().custom);
+    }
+
+    #[test]
+    fn chosen_volume_reaches_the_preview() {
+        let (mut app, fakes) = app_with_fakes();
+        app.on_settings(SettingsAction::Sound(AlarmSound::new(3)));
+
+        app.on_settings(SettingsAction::Volume {
+            volume: Volume::new(40),
+            released: true,
+        });
+        app.on_settings(SettingsAction::Preview);
+
+        assert_eq!(app.state.window().volume, Volume::new(40));
+        assert_eq!(*fakes.sound.borrow(), ["preview 3 at 40"]);
     }
 }

@@ -16,7 +16,7 @@ pub use instance::{SingleInstance, WAIT_FOR_WINDOW, listen_for_show, show_runnin
 pub use monitor::{is_on_screen, work_area};
 pub use notification::Toasts;
 pub use session::is_session_locked;
-pub use sound::SystemSound;
+pub use sound::{SystemSound, follows_volume, is_playable};
 pub use tray::{ShellEvent, Tray};
 pub use updater::GitHub;
 
