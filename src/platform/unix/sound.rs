@@ -2,8 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -73,45 +72,91 @@ fn spawn(file: &Path, volume: Volume) -> Option<Child> {
         .ok()
 }
 
-/// Plays on a thread of its own until told to stop, which it also does when
-/// dropped.
-struct Playback(Arc<AtomicBool>);
+/// What the playback thread and its owner share.
+struct Shared {
+    /// Set once the owner lets go; no `afplay` is started after it.
+    stopped: bool,
+    /// The `afplay` playing now, if any.
+    child: Option<Child>,
+}
+
+/// A thread that panicked holding the lock must not stop the sound from being silenced.
+fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Plays on a thread of its own until told to stop. Dropping it silences the
+/// sound at once.
+struct Playback(Arc<Mutex<Shared>>);
 
 impl Playback {
     fn start(file: PathBuf, volume: Volume, repeat: bool) -> Self {
-        let stopped = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stopped);
+        Self::run(repeat, move || spawn(&file, volume))
+    }
+
+    fn run(repeat: bool, mut spawn: impl FnMut() -> Option<Child> + Send + 'static) -> Self {
+        let shared = Arc::new(Mutex::new(Shared {
+            stopped: false,
+            child: None,
+        }));
+        let thread_shared = Arc::clone(&shared);
         thread::spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                let Some(mut child) = spawn(&file, volume) else {
-                    return;
-                };
+            loop {
+                {
+                    // Spawning under the lock means a drop cannot slip in
+                    // between the check and the store.
+                    let mut guard = lock(&thread_shared);
+                    if guard.stopped {
+                        return;
+                    }
+                    let Some(child) = spawn() else {
+                        return;
+                    };
+                    guard.child = Some(child);
+                }
                 let finished = loop {
-                    if flag.load(Ordering::Relaxed) {
-                        let _ = child.kill();
-                        break false;
+                    {
+                        let mut guard = lock(&thread_shared);
+                        match guard.child.as_mut() {
+                            // The owner dropped, killed and reaped it.
+                            None => break false,
+                            Some(child) => match child.try_wait() {
+                                Ok(None) => {}
+                                // A file that cannot be played ends at once;
+                                // repeating it would only spin.
+                                Ok(Some(status)) => {
+                                    guard.child = None;
+                                    break status.success();
+                                }
+                                Err(_) => {
+                                    if let Some(mut child) = guard.child.take() {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                    }
+                                    break false;
+                                }
+                            },
+                        }
                     }
-                    match child.try_wait() {
-                        // A file that cannot be played ends at once; repeating
-                        // it would only spin.
-                        Ok(Some(status)) => break status.success(),
-                        Ok(None) => thread::sleep(POLL),
-                        Err(_) => break false,
-                    }
+                    thread::sleep(POLL);
                 };
-                let _ = child.wait();
                 if !finished || !repeat {
                     return;
                 }
             }
         });
-        Self(stopped)
+        Self(shared)
     }
 }
 
 impl Drop for Playback {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        let mut shared = lock(&self.0);
+        shared.stopped = true;
+        if let Some(mut child) = shared.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -156,6 +201,51 @@ impl Sound for SystemSound {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    #[test]
+    fn dropping_stops_the_sound_at_once() {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let pid = Arc::new(Mutex::new(None::<u32>));
+        let (count, last) = (Arc::clone(&spawned), Arc::clone(&pid));
+        let playback = Playback::run(true, move || {
+            let child = Command::new("sleep").arg("30").spawn().ok();
+            *last.lock().unwrap() = child.as_ref().map(Child::id);
+            count.fetch_add(1, Ordering::SeqCst);
+            child
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while spawned.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline, "the sound never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pid = pid.lock().unwrap().expect("a child was spawned");
+
+        drop(playback);
+
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the child outlived the playback");
+        thread::sleep(POLL * 4);
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_start_is_not_retried() {
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&spawned);
+        let _playback = Playback::run(true, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        thread::sleep(POLL * 2);
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn every_alarm_number_has_a_name() {

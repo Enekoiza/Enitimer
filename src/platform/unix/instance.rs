@@ -113,7 +113,15 @@ mod tests {
         assert!(first.is_some());
         assert!(SingleInstance::claim_at(&lock).is_none());
         drop(first);
-        assert!(SingleInstance::claim_at(&lock).is_some());
+        // A process spawned meanwhile by another test holds a copy of the file
+        // until it executes, and the lock lasts as long as any copy does.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut claimed = SingleInstance::claim_at(&lock);
+        while claimed.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+            claimed = SingleInstance::claim_at(&lock);
+        }
+        assert!(claimed.is_some());
         let _ = fs::remove_file(lock);
     }
 
