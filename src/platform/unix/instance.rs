@@ -1,0 +1,137 @@
+//! One running copy per user: a lock file that the system releases when the
+//! process ends, even after a crash, and a socket to ask that copy to show
+//! itself.
+
+use std::env;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const POLL: Duration = Duration::from_millis(100);
+pub const WAIT_FOR_WINDOW: Duration = Duration::from_secs(5);
+
+/// A directory only this user can use, and whose files are named after them
+/// where it is shared.
+fn directory() -> PathBuf {
+    env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+}
+
+fn path(extension: &str) -> PathBuf {
+    let user = env::var("USER").unwrap_or_default();
+    directory().join(format!("enitimer-{user}.{extension}"))
+}
+
+/// Held while this copy runs.
+pub struct SingleInstance(
+    #[expect(dead_code, reason = "closing it releases the lock")] Option<File>,
+);
+
+impl SingleInstance {
+    /// `None` if another copy holds the claim.
+    pub fn claim() -> Option<Self> {
+        Self::claim_at(&path("lock"))
+    }
+
+    fn claim_at(lock: &Path) -> Option<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock);
+        // Without a file there is no telling, so the app is let run.
+        let Ok(file) = file else {
+            return Some(Self(None));
+        };
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => None,
+            _ => Some(Self(Some(file))),
+        }
+    }
+}
+
+/// Calls `on_show`, from a thread that lives as long as the process, each time
+/// another copy asks this one to show itself. Returns whether it is listening.
+pub fn listen_for_show(on_show: impl Fn() + Send + 'static) -> bool {
+    listen_at(path("sock"), on_show)
+}
+
+fn listen_at(socket: PathBuf, on_show: impl Fn() + Send + 'static) -> bool {
+    // Whoever held the claim before left it behind, and only a copy holding the
+    // claim gets here.
+    let _ = fs::remove_file(&socket);
+    let Ok(listener) = UnixListener::bind(&socket) else {
+        return false;
+    };
+    thread::spawn(move || {
+        for connection in listener.incoming() {
+            if connection.is_ok() {
+                on_show();
+            }
+        }
+    });
+    true
+}
+
+/// Asks the running copy to show itself, for up to `timeout`. The system brings
+/// the window to the front when it is shown. `title` is only needed on Windows.
+pub fn show_running_copy(_title: &str, timeout: Duration) -> bool {
+    show_at(&path("sock"), timeout)
+}
+
+fn show_at(socket: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // The first copy may not be listening yet.
+        if UnixStream::connect(socket).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    fn unique(name: &str) -> PathBuf {
+        env::temp_dir().join(format!("enitimer-test-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn only_one_copy_holds_the_claim() {
+        let lock = unique("claim.lock");
+        let first = SingleInstance::claim_at(&lock);
+        assert!(first.is_some());
+        assert!(SingleInstance::claim_at(&lock).is_none());
+        drop(first);
+        assert!(SingleInstance::claim_at(&lock).is_some());
+        let _ = fs::remove_file(lock);
+    }
+
+    #[test]
+    fn a_second_copy_makes_the_first_show() {
+        let socket = unique("show.sock");
+        let (shown, asked) = mpsc::channel();
+        assert!(listen_at(socket.clone(), move || {
+            let _ = shown.send(());
+        }));
+
+        assert!(show_at(&socket, Duration::from_secs(2)));
+        assert!(asked.recv_timeout(Duration::from_secs(2)).is_ok());
+        let _ = fs::remove_file(socket);
+    }
+
+    #[test]
+    fn nobody_to_show_gives_up() {
+        assert!(!show_at(&unique("none.sock"), Duration::from_millis(150)));
+    }
+}
