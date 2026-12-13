@@ -1,7 +1,8 @@
 name: Release
 
 # Publishes the version in Cargo.toml if it has not been published yet; fails if
-# it is not higher than the last release.
+# it is not higher than the last release. The release stays a draft until every
+# platform has attached its executable, so the app never sees a partial one.
 on:
   push:
     branches: [master]
@@ -12,11 +13,15 @@ permissions:
 concurrency:
   group: release
 
+env:
+  GH_TOKEN: ${{ github.token }}
+
 jobs:
-  release:
-    runs-on: windows-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      new: ${{ steps.version.outputs.new }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -50,24 +55,68 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "new=$new" >> $env:GITHUB_OUTPUT
 
-      - name: Update Rust
+      # A draft left by a run that failed would stop this one from creating it.
+      - name: Create the draft
         if: steps.version.outputs.new == 'true'
-        run: rustup update stable --no-self-update
-
-      - name: Test
-        if: steps.version.outputs.new == 'true'
-        run: cargo test --locked
-
-      - name: Build
-        if: steps.version.outputs.new == 'true'
-        run: cargo build --release --locked
-
-      # The app looks for an asset with exactly this name.
-      - name: Publish
-        if: steps.version.outputs.new == 'true'
-        shell: pwsh
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          Copy-Item target/release/enitimer.exe EniTimer.exe
-          gh release create $env:TAG EniTimer.exe --target $env:GITHUB_SHA --title $env:TAG --generate-notes --latest
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+
+  build:
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            built: enitimer.exe
+            # The app looks for an asset with exactly this name.
+            asset: EniTimer.exe
+            test: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            built: enitimer
+            asset: EniTimer-macos-arm64
+            test: true
+          # Built on an Apple Silicon runner, which cannot run what it builds.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            built: enitimer
+            asset: EniTimer-macos-x64
+            test: false
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Update Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup target add ${{ matrix.target }}
+
+      - name: Test
+        if: matrix.test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Attach
+        shell: bash
+        run: |
+          cp "target/${{ matrix.target }}/release/${{ matrix.built }}" "${{ matrix.asset }}"
+          gh release upload "$TAG" "${{ matrix.asset }}" --clobber
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - name: Publish
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

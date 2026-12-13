@@ -8,8 +8,13 @@ use std::thread;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// The name of the executable attached to every release.
+/// The name of the executable attached to every release for this system.
+#[cfg(windows)]
 const ASSET: &str = "EniTimer.exe";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ASSET: &str = "EniTimer-macos-arm64";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const ASSET: &str = "EniTimer-macos-x64";
 /// Anything downloaded from elsewhere is refused.
 const DOWNLOADS: &str = "https://github.com/Enekoiza/Enitimer/releases/download/";
 
@@ -324,15 +329,17 @@ mod tests {
     use super::fake::{FakeSource, INSTALLED_AT, NEW_EXE, finish};
     use super::*;
 
-    const URL: &str = "https://github.com/Enekoiza/Enitimer/releases/download/v1.2.0/EniTimer.exe";
+    fn url() -> String {
+        format!("{DOWNLOADS}v1.2.0/{ASSET}")
+    }
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
     fn asset() -> Value {
         json!({
-            "name": "EniTimer.exe",
+            "name": ASSET,
             "size": 3,
             "digest": format!("sha256:{ABC_SHA256}"),
-            "browser_download_url": URL,
+            "browser_download_url": url(),
         })
     }
 
@@ -342,7 +349,7 @@ mod tests {
 
     fn release() -> Release {
         Release {
-            url: URL.to_owned(),
+            url: url(),
             size: 3,
             sha256: ABC_SHA256.to_owned(),
         }

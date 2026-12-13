@@ -6,7 +6,21 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// The resource id `winresource` gives the executable's icon.
+#[cfg(windows)]
 const ICON_RESOURCE: u16 = 1;
+
+/// The icon of the executable. Windows has it as a resource; elsewhere there is
+/// none, so it is drawn from the same image the window uses.
+fn icon() -> Option<Icon> {
+    #[cfg(windows)]
+    return Icon::from_resource(ICON_RESOURCE, None).ok();
+    #[cfg(not(windows))]
+    {
+        let image =
+            eframe::icon_data::from_png_bytes(include_bytes!("../../assets/enitimer.png")).ok()?;
+        Icon::from_rgba(image.rgba, image.width, image.height).ok()
+    }
+}
 
 /// What the user asks of the app from outside its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +34,7 @@ pub struct Tray(#[expect(dead_code, reason = "dropping it removes the icon")] Tr
 
 impl Tray {
     /// Must be called on the thread that runs the window's event loop. `None`
-    /// if Windows does not accept the icon.
+    /// if the system does not accept the icon.
     pub fn new(on_event: impl Fn(ShellEvent) + Clone + Send + Sync + 'static) -> Option<Self> {
         let open = MenuItem::new("Abrir", true, None);
         let quit = MenuItem::new("Salir", true, None);
@@ -28,7 +42,7 @@ impl Tray {
         menu.append_items(&[&open, &quit]).ok()?;
 
         let icon = TrayIconBuilder::new()
-            .with_icon(Icon::from_resource(ICON_RESOURCE, None).ok()?)
+            .with_icon(icon()?)
             .with_tooltip("EniTimer")
             .with_menu(Box::new(menu))
             // The left click opens the app; the menu is on the right one.

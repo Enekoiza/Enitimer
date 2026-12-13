@@ -240,6 +240,27 @@ mod tests {
         open_panel(path).custom
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn custom_option_needs_an_existing_file() {
+        let file = std::env::temp_dir().join(format!("enitimer-option-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        assert!(!offers_custom(None));
+        assert!(!offers_custom(Some(file.clone())));
+
+        std::fs::write(&file, b"audio").unwrap();
+        assert!(offers_custom(Some(file.clone())));
+        // The player scales any file.
+        assert!(!open_panel(Some(file.clone())).full_volume);
+        std::fs::remove_file(&file).unwrap();
+        assert!(!offers_custom(Some(file)));
+
+        assert_eq!(sound_options(false).count(), 10);
+        assert_eq!(sound_options(true).last(), Some(AlarmSound::CUSTOM));
+    }
+
+    // Windows plays only PCM WAV files, and can only scale 16-bit ones.
+    #[cfg(windows)]
     #[test]
     fn custom_option_needs_a_playable_file() {
         let file = std::env::temp_dir().join(format!("enitimer-option-{}.wav", std::process::id()));

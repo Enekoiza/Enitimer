@@ -127,14 +127,15 @@ impl Storage {
         Self { path }
     }
 
-    /// `%APPDATA%\EniTimer\countdowns.json`.
+    /// `%APPDATA%\EniTimer\countdowns.json` on Windows, and
+    /// `~/Library/Application Support/EniTimer/countdowns.json` on macOS.
     pub fn default_path() -> Option<PathBuf> {
-        let app_data = std::env::var_os("APPDATA")?;
-        Some(
-            PathBuf::from(app_data)
-                .join("EniTimer")
-                .join("countdowns.json"),
-        )
+        let data = if cfg!(windows) {
+            PathBuf::from(std::env::var_os("APPDATA")?)
+        } else {
+            PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support")
+        };
+        Some(data.join("EniTimer").join("countdowns.json"))
     }
 
     pub fn load(&self, now: Now) -> Loaded {

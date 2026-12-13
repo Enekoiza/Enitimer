@@ -51,10 +51,24 @@ impl Source for GitHub {
 fn replace(exe: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // Next to it, so that a folder that cannot be written to fails here.
     let download = exe.with_extension("download");
-    let replaced = fs::write(&download, bytes).and_then(|()| self_replace::self_replace(&download));
+    let replaced = fs::write(&download, bytes)
+        .and_then(|()| make_executable(&download))
+        .and_then(|()| self_replace::self_replace(&download));
     // Left over either way; there is nothing to do if it stays.
     let _ = fs::remove_file(&download);
     replaced
+}
+
+/// A file written now would not be allowed to run, and replaces one that was.
+#[cfg(unix)]
+fn make_executable(file: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_file: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn agent(timeout: Duration) -> Agent {
