@@ -42,6 +42,15 @@ pub fn widget_height(countdowns: usize, area: Option<Rect>) -> f32 {
     })
 }
 
+/// How far down the content starts when the title bar is drawn over it, as
+/// `measured` by the system. Only the normal view has a title bar.
+pub fn top_inset(view: View, measured: f32) -> f32 {
+    match view {
+        View::Normal => measured,
+        View::Widget | View::Alert => 0.0,
+    }
+}
+
 /// A pending alarm takes over; the chosen mode comes back once it stops.
 pub fn view(mode: Mode, ringing: bool) -> View {
     match (ringing, mode) {
@@ -383,6 +392,14 @@ mod tests {
             area_in_points([-3840, 0, 0, 2160], 1.5),
             Rect::from_min_max(pos2(-2560.0, 0.0), pos2(0.0, 1440.0))
         );
+    }
+
+    #[test]
+    fn only_the_normal_view_leaves_room_for_the_titlebar() {
+        assert_eq!(top_inset(View::Normal, 28.0), 28.0);
+        assert_eq!(top_inset(View::Widget, 28.0), 0.0);
+        assert_eq!(top_inset(View::Alert, 28.0), 0.0);
+        assert_eq!(top_inset(View::Normal, 0.0), 0.0);
     }
 
     #[test]

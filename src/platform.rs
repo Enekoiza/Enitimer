@@ -5,6 +5,7 @@
 //! Each system has its own module, and this one exposes the one being built
 //! for under the same names.
 
+mod titlebar;
 mod tray;
 mod updater;
 
@@ -18,5 +19,6 @@ mod unix;
 #[cfg(not(windows))]
 pub use unix::*;
 
+pub use titlebar::keep_titlebar_transparent;
 pub use tray::{ShellEvent, Tray};
 pub use updater::GitHub;

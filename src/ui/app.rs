@@ -58,6 +58,9 @@ pub struct App {
     settings: Settings,
     /// `None` until the first frame.
     view: Option<View>,
+    /// How far the title bar reaches into the window, in points; the system
+    /// reports it, and it is zero where the content starts below the bar.
+    titlebar_inset: f32,
     /// Placements reported before this belong to the previous view.
     observe_from: Option<Instant>,
     settle: Settle,
@@ -151,6 +154,7 @@ impl App {
             editor: None,
             settings: Settings::default(),
             view: None,
+            titlebar_inset: 0.0,
             observe_from: None,
             settle: Settle::default(),
             last_outer_px: None,
@@ -415,10 +419,19 @@ impl App {
             .min()
     }
 
+    /// Where the content starts, below the title bar if it is drawn over it.
+    fn top_margin(&self) -> f32 {
+        self.view
+            .map_or(0.0, |view| mode::top_inset(view, self.titlebar_inset))
+    }
+
     fn normal(&mut self, ui: &mut egui::Ui, now: Now) {
         let ctx = ui.ctx().clone();
 
-        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+        let frame = egui::Frame::central_panel(ui.style());
+        let mut margin = frame.inner_margin;
+        margin.top = margin.top.saturating_add(self.top_margin().round() as i8);
+        frame.inner_margin(margin).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             ui.horizontal(|ui| {
                 if ui.add(Button::new("Nuevo")).clicked() {
@@ -679,9 +692,17 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = Now::read();
+
+        // The change of view that needs it takes effect after the frame, so
+        // the next one measures it.
+        let inset = platform::keep_titlebar_transparent(frame);
+        if (inset - self.titlebar_inset).abs() > 0.5 {
+            self.titlebar_inset = inset;
+            ctx.request_repaint();
+        }
 
         self.draw(ui, now);
         // The actions above may have changed what expires next.
@@ -1683,5 +1704,20 @@ mod tests {
 
         assert_eq!(app.state.window().volume, Volume::new(40));
         assert_eq!(*fakes.sound.borrow(), ["preview 3 at 40"]);
+    }
+
+    #[test]
+    fn normal_view_leaves_room_for_the_titlebar() {
+        let mut app = app();
+        app.titlebar_inset = 28.0;
+
+        // Before the first frame there is no view to ask.
+        assert_eq!(app.top_margin(), 0.0);
+        app.view = Some(View::Normal);
+        assert_eq!(app.top_margin(), 28.0);
+        app.view = Some(View::Widget);
+        assert_eq!(app.top_margin(), 0.0);
+        app.view = Some(View::Alert);
+        assert_eq!(app.top_margin(), 0.0);
     }
 }
