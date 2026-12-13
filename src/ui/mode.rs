@@ -51,6 +51,16 @@ pub fn top_inset(view: View, measured: f32) -> f32 {
     }
 }
 
+/// `measured` in the system's points as egui points, which differ once the
+/// user zooms. Unchanged while the system's scale is unknown.
+pub fn to_egui_points(
+    measured: f32,
+    native_pixels_per_point: Option<f32>,
+    pixels_per_point: f32,
+) -> f32 {
+    native_pixels_per_point.map_or(measured, |native| measured * native / pixels_per_point)
+}
+
 /// A pending alarm takes over; the chosen mode comes back once it stops.
 pub fn view(mode: Mode, ringing: bool) -> View {
     match (ringing, mode) {
@@ -400,6 +410,14 @@ mod tests {
         assert_eq!(top_inset(View::Widget, 28.0), 0.0);
         assert_eq!(top_inset(View::Alert, 28.0), 0.0);
         assert_eq!(top_inset(View::Normal, 0.0), 0.0);
+    }
+
+    #[test]
+    fn system_points_follow_the_zoom() {
+        assert_eq!(to_egui_points(28.0, Some(2.0), 2.0), 28.0);
+        assert_eq!(to_egui_points(28.0, Some(2.0), 4.0), 14.0);
+        assert_eq!(to_egui_points(28.0, Some(1.0), 0.5), 56.0);
+        assert_eq!(to_egui_points(28.0, None, 3.0), 28.0);
     }
 
     #[test]

@@ -698,7 +698,11 @@ impl eframe::App for App {
 
         // The change of view that needs it takes effect after the frame, so
         // the next one measures it.
-        let inset = platform::keep_titlebar_transparent(frame);
+        let inset = mode::to_egui_points(
+            platform::keep_titlebar_transparent(frame),
+            ctx.native_pixels_per_point(),
+            ctx.pixels_per_point(),
+        );
         if (inset - self.titlebar_inset).abs() > 0.5 {
             self.titlebar_inset = inset;
             ctx.request_repaint();

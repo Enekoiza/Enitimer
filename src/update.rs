@@ -11,9 +11,9 @@ use sha2::{Digest, Sha256};
 /// The name of the executable attached to every release for this system.
 #[cfg(windows)]
 const ASSET: &str = "EniTimer.exe";
-#[cfg(all(not(windows), target_arch = "aarch64"))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const ASSET: &str = "EniTimer-macos-arm64";
-#[cfg(all(not(windows), not(target_arch = "aarch64")))]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 const ASSET: &str = "EniTimer-macos-x64";
 /// Anything downloaded from elsewhere is refused.
 const DOWNLOADS: &str = "https://github.com/Enekoiza/Enitimer/releases/download/";

@@ -1,5 +1,4 @@
-//! macOS integration, which other Unix systems share where they can: a lock
-//! file and a socket for the single copy, a launch agent for starting at
+//! macOS integration: a lock file and a socket for the single copy, a launch agent for starting at
 //! sign-in, `afplay` for the alarm and `osascript` for notifications.
 
 mod autostart;

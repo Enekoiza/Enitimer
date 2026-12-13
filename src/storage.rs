@@ -128,7 +128,7 @@ impl Storage {
     }
 
     /// `%APPDATA%\EniTimer\countdowns.json` on Windows, and
-    /// `~/Library/Application Support/EniTimer/countdowns.json` elsewhere.
+    /// `~/Library/Application Support/EniTimer/countdowns.json` on macOS.
     pub fn default_path() -> Option<PathBuf> {
         let data = if cfg!(windows) {
             PathBuf::from(std::env::var_os("APPDATA")?)

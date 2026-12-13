@@ -50,8 +50,9 @@ fn main() -> eframe::Result {
         if autostarted {
             return Ok(());
         }
-        // The first copy may be hidden, and only it can show itself again; this
-        // one, having the user's attention, then brings it to the front.
+        // The first copy may be hidden, and only it can show itself again; on
+        // Windows this one, having the user's attention, then brings it to the
+        // front.
         platform::show_running_copy(APP_NAME, platform::WAIT_FOR_WINDOW);
         return Ok(());
     };

@@ -2,27 +2,22 @@
 //! process ends, even after a crash, and a socket to ask that copy to show
 //! itself.
 
-use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::storage::Storage;
+
 const POLL: Duration = Duration::from_millis(100);
 pub const WAIT_FOR_WINDOW: Duration = Duration::from_secs(5);
 
-/// A directory only this user can use, and whose files are named after them
-/// where it is shared.
-fn directory() -> PathBuf {
-    env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-}
-
-fn path(extension: &str) -> PathBuf {
-    let user = env::var("USER").unwrap_or_default();
-    directory().join(format!("enitimer-{user}.{extension}"))
+/// Next to the countdowns the claim protects, so every copy of this user
+/// finds the same files whatever its environment. `None` where there is no
+/// data folder either.
+fn path(name: &str) -> Option<PathBuf> {
+    Some(Storage::default_path()?.with_file_name(name))
 }
 
 /// Held while this copy runs.
@@ -33,10 +28,14 @@ pub struct SingleInstance(
 impl SingleInstance {
     /// `None` if another copy holds the claim.
     pub fn claim() -> Option<Self> {
-        Self::claim_at(&path("lock"))
+        path("instance.lock").map_or(Some(Self(None)), |lock| Self::claim_at(&lock))
     }
 
     fn claim_at(lock: &Path) -> Option<Self> {
+        // The data folder does not exist before the first save.
+        if let Some(folder) = lock.parent() {
+            let _ = fs::create_dir_all(folder);
+        }
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -56,7 +55,7 @@ impl SingleInstance {
 /// Calls `on_show`, from a thread that lives as long as the process, each time
 /// another copy asks this one to show itself. Returns whether it is listening.
 pub fn listen_for_show(on_show: impl Fn() + Send + 'static) -> bool {
-    listen_at(path("sock"), on_show)
+    path("instance.sock").is_some_and(|socket| listen_at(socket, on_show))
 }
 
 fn listen_at(socket: PathBuf, on_show: impl Fn() + Send + 'static) -> bool {
@@ -76,10 +75,12 @@ fn listen_at(socket: PathBuf, on_show: impl Fn() + Send + 'static) -> bool {
     true
 }
 
-/// Asks the running copy to show itself, for up to `timeout`. The system brings
-/// the window to the front when it is shown. `title` is only needed on Windows.
+/// Asks the running copy to show itself, for up to `timeout`. That copy asks the
+/// system to bring its window to the front, but macOS may leave it behind the
+/// active app: since macOS 14 activation is cooperative, and this process exits
+/// without yielding it. `title` is only needed on Windows.
 pub fn show_running_copy(_title: &str, timeout: Duration) -> bool {
-    show_at(&path("sock"), timeout)
+    path("instance.sock").is_some_and(|socket| show_at(&socket, timeout))
 }
 
 fn show_at(socket: &Path, timeout: Duration) -> bool {
@@ -98,6 +99,7 @@ fn show_at(socket: &Path, timeout: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::sync::mpsc;
 
     use super::*;
