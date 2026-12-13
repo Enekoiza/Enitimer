@@ -1,5 +1,6 @@
-//! macOS integration: a lock file and a socket for the single copy, a launch agent for starting at
-//! sign-in, `afplay` for the alarm and `osascript` for notifications.
+//! macOS integration: a lock file and a socket for the single copy, a launch
+//! agent for starting at sign-in, `afplay` for the alarm and `osascript` for
+//! notifications.
 
 mod autostart;
 mod instance;

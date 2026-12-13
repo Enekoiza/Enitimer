@@ -3,9 +3,10 @@
 use eframe::Frame;
 
 /// Brings back the content under the title bar, and returns how far the bar
-/// reaches into the window, in the system's points (egui's only at zoom 1). The system takes the content view back
-/// whenever the window changes between decorated and not, and winit does not
-/// give it again. Zero where the content starts below the bar.
+/// reaches into the window, in the system's points (egui's only at zoom 1).
+/// The system takes the content view back whenever the window changes
+/// between decorated and not, and winit does not give it again. Zero where
+/// the content starts below the bar.
 #[cfg(target_os = "macos")]
 pub fn keep_titlebar_transparent(frame: &Frame) -> f32 {
     use objc2_app_kit::{NSView, NSWindowStyleMask};
