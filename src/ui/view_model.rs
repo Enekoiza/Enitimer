@@ -141,13 +141,15 @@ fn hours_minutes_seconds(remaining: Duration) -> String {
     )
 }
 
+/// Rounds partial minutes up, so that `0d 00:00` is only shown once expired.
 fn days_hours_minutes(remaining: Duration) -> String {
-    let total = remaining.as_secs();
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    let minutes = seconds.div_ceil(60);
     format!(
         "{}d {:02}:{:02}",
-        total / 86_400,
-        total / 3_600 % 24,
-        total / 60 % 60
+        minutes / 1_440,
+        minutes / 60 % 24,
+        minutes % 60
     )
 }
 
@@ -197,6 +199,16 @@ mod tests {
 
     fn row_at(countdown: &Countdown, now: Now) -> Row {
         row(countdown, now, &TimeZone::UTC)
+    }
+
+    #[test]
+    fn date_rounds_up_to_the_minute_so_zero_means_expired() {
+        let start = start();
+        let soon = Countdown::date(3, "Ya".into(), "2026-12-14T00:12:00Z".parse().unwrap());
+        assert_eq!(row_at(&soon, later(start, 1)).time, "0d 00:01"); // 59 s left
+        assert_eq!(row_at(&soon, later(start, 60)).time, "0d 00:00"); // expired
+        let tomorrow = Countdown::date(4, "Mañana".into(), "2026-12-15T00:11:00Z".parse().unwrap());
+        assert_eq!(row_at(&tomorrow, later(start, 30)).time, "1d 00:00"); // 23:59:30 left
     }
 
     #[test]

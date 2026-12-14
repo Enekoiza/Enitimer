@@ -41,6 +41,8 @@ const CUSTOM_SOUND_FILE: &str = "alarm.wav";
 const NAME_LIMIT: usize = 60;
 /// Room for the buttons the system draws in the corner of the title bar.
 const MACOS_BUTTONS: f32 = 64.0;
+/// The alert's size in logical pixels, fixed by its min and max size in `main.slint`.
+const ALERT_SIZE: [f32; 2] = [400.0, 240.0];
 
 thread_local! {
     /// What the background threads ask the interface thread to run.
@@ -72,6 +74,7 @@ struct Inner {
     /// Set to the executable to start once this copy has closed.
     restart: Rc<Cell<Option<PathBuf>>>,
     rows: Rc<VecModel<RowData>>,
+    alert_rows: Rc<VecModel<AlertRow>>,
     /// The form being filled in, with what it keeps besides its fields.
     form: Option<Form>,
     /// The sounds the settings list, in order.
@@ -129,6 +132,8 @@ pub fn run(
     let custom_sound = custom_sound_path(Storage::default_path());
     let rows = Rc::new(VecModel::default());
     main.set_rows(ModelRc::from(Rc::clone(&rows)));
+    let alert_rows = Rc::new(VecModel::default());
+    alert.set_items(ModelRc::from(Rc::clone(&alert_rows)));
     main.set_custom_chrome(cfg!(windows));
     main.set_leading_inset(if cfg!(target_os = "macos") {
         MACOS_BUTTONS
@@ -164,6 +169,7 @@ pub fn run(
             .map(|github| Updater::new(Arc::new(github), env!("CARGO_PKG_VERSION"))),
         restart,
         rows,
+        alert_rows,
         form: None,
         sounds: Vec::new(),
         settle: Settle::default(),
@@ -286,8 +292,16 @@ fn wire_main(main: &MainWindow, handle: &Handle) {
     });
     let closing = handle.clone();
     main.window().on_close_requested(move || {
-        closing.run(|inner, main, alert| inner.close_main(main, alert));
-        CloseRequestResponse::HideWindow
+        // Hiding without `close_main` could leave the app running with no
+        // window and no tray to bring it back.
+        if closing
+            .run(|inner, main, alert| inner.close_main(main, alert))
+            .is_some()
+        {
+            CloseRequestResponse::HideWindow
+        } else {
+            CloseRequestResponse::KeepWindowShown
+        }
     });
 }
 
@@ -313,6 +327,31 @@ fn bring_to_front(alert: &AlertWindow) {
         window.focus_window();
         window.request_user_attention(Some(winit::window::UserAttentionType::Critical));
     });
+}
+
+/// Puts the alert in the middle of the usable part of its screen, as the
+/// system would otherwise leave it near a corner on Windows.
+fn centre(alert: &AlertWindow) {
+    let window = alert.window();
+    let Some(area) = window.with_winit_window(platform::work_area).flatten() else {
+        return;
+    };
+    let at = placement::centred(area, ALERT_SIZE);
+    window.set_position(LogicalPosition::new(at[0], at[1]));
+}
+
+/// Puts `rows` into `model`, changing only what differs when the length is the
+/// same, so that a list keeps its place and its scroll position.
+fn update_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    if rows.len() == model.row_count() {
+        for (index, row) in rows.into_iter().enumerate() {
+            if model.row_data(index).as_ref() != Some(&row) {
+                model.set_row_data(index, row);
+            }
+        }
+    } else {
+        model.set_vec(rows);
+    }
 }
 
 impl Inner {
@@ -385,11 +424,12 @@ impl Inner {
                 elapsed: format_elapsed(time_between(countdown.target_utc(), now.utc)).into(),
             })
             .collect();
-        alert.set_items(ModelRc::new(VecModel::from(items)));
+        update_model(&self.alert_rows, items);
         if !self.alert_shown {
             self.alert_shown = true;
             alert.set_snooze_minutes(self.state.window().snooze.get() as i32);
             let _ = alert.show();
+            centre(alert);
             bring_to_front(alert);
         } else if expired {
             bring_to_front(alert);
@@ -405,16 +445,7 @@ impl Inner {
             .into_iter()
             .map(|countdown| row_data(&view_model::row(countdown, now, &self.zone)))
             .collect();
-        if rows.len() == self.rows.row_count() {
-            // Only what changed, so that the list keeps its place.
-            for (index, row) in rows.into_iter().enumerate() {
-                if self.rows.row_data(index).as_ref() != Some(&row) {
-                    self.rows.set_row_data(index, row);
-                }
-            }
-        } else {
-            self.rows.set_vec(rows);
-        }
+        update_model(&self.rows, rows);
 
         main.set_message(self.state.message().unwrap_or_default().into());
         main.set_pinned(self.state.window().pinned);
@@ -780,5 +811,16 @@ mod tests {
             Some(PathBuf::from("/data/enitimer/alarm.wav"))
         );
         assert_eq!(custom_sound_path(None), None);
+    }
+
+    #[test]
+    fn models_update_rows_in_place() {
+        let model = VecModel::from(vec![1, 2, 3]);
+
+        update_model(&model, vec![1, 5, 3]);
+        assert_eq!(model.iter().collect::<Vec<_>>(), vec![1, 5, 3]);
+
+        update_model(&model, vec![7]);
+        assert_eq!(model.iter().collect::<Vec<_>>(), vec![7]);
     }
 }
