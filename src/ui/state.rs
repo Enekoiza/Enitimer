@@ -7,8 +7,9 @@ use jiff::tz::TimeZone;
 use crate::domain::countdown::{Countdown, Now};
 use crate::domain::draft::{Draft, DraftError};
 use crate::domain::list::Countdowns;
-use crate::domain::window::{AlarmSound, Mode, Preferences, SnoozeMinutes, Volume};
+use crate::domain::window::{AlarmSound, Preferences, SnoozeMinutes, Volume};
 use crate::storage::{LoadWarning, Storage};
+use crate::ui::view_model::RowAction;
 
 pub struct AppState {
     countdowns: Countdowns,
@@ -132,6 +133,16 @@ impl AppState {
         }
     }
 
+    /// Does what the button at the end of a row says.
+    pub fn apply(&mut self, id: u64, action: RowAction, now: Now) {
+        match action {
+            RowAction::Pause => self.pause(id, now),
+            RowAction::Resume => self.resume(id, now),
+            RowAction::Start | RowAction::Restart => self.restart(id, now),
+            RowAction::None => {}
+        }
+    }
+
     pub fn stop(&mut self, id: u64) {
         if self.countdowns.stop(id) {
             self.save();
@@ -187,9 +198,9 @@ impl AppState {
         self.window
     }
 
-    pub fn set_mode(&mut self, mode: Mode) {
-        if self.window.mode != mode {
-            self.window.mode = mode;
+    pub fn set_pinned(&mut self, pinned: bool) {
+        if self.window.pinned != pinned {
+            self.window.pinned = pinned;
             self.save();
         }
     }
@@ -221,7 +232,7 @@ mod tests {
     use super::*;
     use crate::domain::countdown::Countdown;
     use crate::domain::repeat::Repeat;
-    use crate::domain::window::{Mode, Position, SnoozeMinutes};
+    use crate::domain::window::{Position, SnoozeMinutes};
     use crate::storage::tests::TempDir;
 
     fn start() -> Now {
@@ -285,6 +296,45 @@ mod tests {
             .unwrap();
 
         assert_eq!(names(&state_in(&dir)), ["Rice"]);
+    }
+
+    #[test]
+    fn pinning_is_saved_and_only_written_when_it_changes() {
+        let dir = TempDir::new("pin");
+        let mut state = state_in(&dir);
+        assert!(!state.window().pinned);
+
+        state.set_pinned(true);
+        assert!(state_in(&dir).window().pinned);
+
+        state.set_pinned(false);
+        assert!(!state_in(&dir).window().pinned);
+    }
+
+    #[test]
+    fn row_actions_drive_the_countdown() {
+        let dir = TempDir::new("row-actions");
+        let mut state = state_in(&dir);
+        let now = start();
+        state
+            .create(&timer("Pasta", 1), now, &TimeZone::UTC)
+            .unwrap();
+        let paused = |state: &AppState| state.countdowns().get(1).unwrap().is_paused();
+
+        state.apply(1, RowAction::Pause, now);
+        assert!(paused(&state));
+
+        state.apply(1, RowAction::Resume, now);
+        assert!(!paused(&state));
+
+        state.stop(1);
+        assert!(state.countdowns().get(1).unwrap().is_stopped());
+        state.apply(1, RowAction::Start, now);
+        assert!(state.countdowns().get(1).unwrap().is_counting());
+
+        state.apply(1, RowAction::None, now);
+        assert!(state.countdowns().get(1).unwrap().is_counting());
+        assert_eq!(names(&state_in(&dir)), ["Pasta"]);
     }
 
     #[test]
@@ -374,28 +424,18 @@ mod tests {
     }
 
     #[test]
-    fn mode_change_saves() {
-        let dir = TempDir::new("mode");
-        let mut state = state_in(&dir);
-
-        state.set_mode(Mode::Widget);
-
-        assert_eq!(state_in(&dir).window().mode, Mode::Widget);
-    }
-
-    #[test]
     fn window_placement_is_saved_on_request() {
         let dir = TempDir::new("placement");
         let mut state = state_in(&dir);
         let mut window = state.window();
-        window.widget = Some(Position::new([10.0, 20.0], 1.0));
+        window.normal.position = Some(Position::new([10.0, 20.0], 1.0));
 
         state.set_window(window);
-        assert_eq!(state_in(&dir).window().widget, None);
+        assert_eq!(state_in(&dir).window().normal.position, None);
         state.save_window();
 
         assert_eq!(
-            state_in(&dir).window().widget,
+            state_in(&dir).window().normal.position,
             Some(Position::new([10.0, 20.0], 1.0))
         );
     }

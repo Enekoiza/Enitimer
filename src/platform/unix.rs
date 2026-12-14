@@ -19,12 +19,6 @@ pub fn is_on_screen(_left: i32, _top: i32) -> bool {
     true
 }
 
-/// The usable part of the monitor nearest to `near`. `None`: the caller falls
-/// back to the size egui reports for the monitor.
-pub fn work_area(_near: Option<[i32; 4]>) -> Option<[i32; 4]> {
-    None
-}
-
 /// Whether the user's session is locked. It cannot be told, so the alarm rings.
 pub fn is_session_locked() -> bool {
     false

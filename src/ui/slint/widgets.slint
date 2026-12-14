@@ -1,0 +1,389 @@
+// The small pieces the screens are built from.
+
+import { Theme } from "theme.slint";
+
+export enum Tone { normal, muted, accent }
+
+export enum RowAction { none, pause, resume, start, restart }
+
+export struct RowData {
+    id: int,
+    name: string,
+    meta: string,
+    time: string,
+    tone: Tone,
+    action: RowAction,
+    repeats: bool,
+    progress: float,
+    has-progress: bool,
+    progress-active: bool,
+    is-timer: bool,
+    can-stop: bool,
+}
+
+export struct AlertRow {
+    name: string,
+    elapsed: string,
+}
+
+/// A square button that only shows an icon.
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <length> icon-size: 14px;
+    in property <string> label;
+    /// Drawn in the accent colour, like a pressed toggle.
+    in property <bool> active: false;
+    /// Turns red under the pointer, like the close button of Windows.
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    background: touch.has-hover ? (danger ? Theme.close-hover : Theme.hover) : transparent;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: root.active;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+
+    Image {
+        source: root.icon;
+        width: root.icon-size;
+        height: root.icon-size;
+        colorize: root.active ? Theme.accent
+            : (touch.has-hover ? (root.danger ? #FFFFFF : Theme.text) : Theme.muted);
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// The filled button of a dialog and the outlined one.
+export component DialogButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <length> side-padding: primary ? 16px : 14px;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 34px;
+    min-width: label.preferred-width + 2 * side-padding;
+    border-radius: 6px;
+    border-width: primary ? 0px : 1px;
+    border-color: Theme.border;
+    background: primary ? Theme.primary-bg
+        : (touch.has-hover ? Theme.hover : transparent);
+    opacity: primary && touch.has-hover ? 0.88 : (enabled ? 1.0 : 0.5);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+
+    label := Text {
+        text: root.text;
+        color: primary ? Theme.primary-text : Theme.text;
+        font-family: Theme.sans;
+        font-size: 13px;
+        font-weight: 500;
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Rectangle {
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
+        border-radius: 6px;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// A one-line text box.
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> mono: false;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <TextHorizontalAlignment> align: left;
+    in property <length> field-height: 36px;
+    in property <bool> enabled: true;
+    callback accepted();
+    callback edited(string);
+
+    public function focus-input() {
+        input.focus();
+    }
+
+    height: field-height;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    background: Theme.input-bg;
+
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        single-line: true;
+        enabled: root.enabled;
+        vertical-alignment: center;
+        horizontal-alignment: root.align;
+        color: Theme.text;
+        font-family: root.mono ? Theme.mono : Theme.sans;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        accessible-label: root.label;
+        accepted => { root.accepted(); }
+        edited => { root.edited(self.text); }
+    }
+
+    Text {
+        visible: input.text == "";
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.muted;
+        horizontal-alignment: root.align;
+        vertical-alignment: center;
+        font-family: input.font-family;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+    }
+}
+
+/// A box that can be ticked, with its text.
+export component Check inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    height: 20px;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggle(); }
+
+    function toggle() {
+        if (root.enabled) {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (root.height - self.height) / 2;
+            border-radius: 3px;
+            border-width: 1.5px;
+            border-color: root.checked ? Theme.accent : Theme.muted;
+            background: root.checked ? Theme.accent : transparent;
+            Image {
+                visible: root.checked;
+                width: 12px;
+                height: 12px;
+                source: @image-url("../../../assets/icons/check.svg");
+                colorize: Theme.bg;
+            }
+            Rectangle {
+                border-width: focus.has-focus ? 2px : 0px;
+                border-color: Theme.accent;
+                border-radius: 3px;
+                x: -3px;
+                y: -3px;
+                width: parent.width + 6px;
+                height: parent.height + 6px;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-family: Theme.sans;
+            font-size: 13px;
+            vertical-alignment: center;
+            opacity: root.enabled ? 1.0 : 0.5;
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " ") {
+                root.toggle();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggle(); }
+    }
+}
+
+/// Two options side by side, one selected.
+export component Segmented inherits Rectangle {
+    in property <string> first;
+    in property <string> second;
+    in-out property <bool> second-selected;
+    in property <bool> enabled: true;
+    callback picked(bool);
+
+    height: 38px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.seg-bg;
+    accessible-role: tab;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        for label[index] in [root.first, root.second]: Rectangle {
+            property <bool> selected: (index == 1) == root.second-selected;
+            border-radius: 6px;
+            background: selected ? Theme.seg-sel : transparent;
+            drop-shadow-blur: selected && !Theme.dark ? 2px : 0px;
+            drop-shadow-offset-y: 1px;
+            drop-shadow-color: #0000001A;
+            accessible-role: tab;
+            accessible-label: label;
+            accessible-checked: selected;
+            accessible-action-default => { root.pick(index == 1); }
+            Text {
+                text: label;
+                color: selected ? Theme.text : (area.has-hover ? Theme.text : Theme.muted);
+                font-family: Theme.sans;
+                font-size: 13px;
+                font-weight: 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            area := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => { root.pick(index == 1); }
+            }
+        }
+    }
+
+    function pick(second: bool) {
+        root.second-selected = second;
+        root.picked(second);
+    }
+}
+
+/// The card that floats over a dimmed window.
+export component Modal inherits Rectangle {
+    in property <string> heading;
+    callback dismissed();
+    background: Theme.overlay;
+
+    // Clicks outside the card do not reach the list under it.
+    TouchArea {}
+
+    Rectangle {
+        x: 16px;
+        y: max(16px, (parent.height - self.height) / 2);
+        width: parent.width - 32px;
+        height: content.preferred-height + 36px;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.raised;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 16px;
+        drop-shadow-color: Theme.shadow;
+
+        content := VerticalLayout {
+            x: 18px;
+            y: 18px;
+            width: parent.width - 36px;
+            height: parent.height - 36px;
+            spacing: 16px;
+            Text {
+                text: root.heading;
+                color: Theme.text;
+                font-family: Theme.sans;
+                font-size: 15px;
+                font-weight: 600;
+                accessible-role: text;
+            }
+            @children
+        }
+    }
+}
+
+/// One of the three numbers of a duration, with its unit under it.
+export component DurationBox inherits VerticalLayout {
+    in-out property <string> text <=> field.text;
+    in property <string> unit;
+    in property <bool> enabled: true;
+    callback accepted();
+    spacing: 4px;
+    horizontal-stretch: 1;
+
+    field := Field {
+        enabled: root.enabled;
+        placeholder: "00";
+        label: root.unit;
+        mono: true;
+        font-size: 20px;
+        font-weight: 500;
+        align: center;
+        field-height: 44px;
+        accepted => { root.accepted(); }
+    }
+    Text {
+        text: root.unit;
+        color: Theme.muted;
+        font-family: Theme.sans;
+        font-size: 11px;
+        horizontal-alignment: center;
+    }
+}
+
+export component Colon inherits Text {
+    text: ":";
+    color: Theme.muted;
+    font-family: Theme.mono;
+    font-size: 18px;
+    vertical-alignment: center;
+    height: 44px;
+}

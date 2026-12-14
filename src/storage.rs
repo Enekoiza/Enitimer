@@ -13,7 +13,7 @@ use crate::domain::countdown::{Countdown, Kind, Now};
 use crate::domain::list::Countdowns;
 use crate::domain::repeat::Repeat;
 use crate::domain::window::{
-    AlarmSound, Mode, NormalPlacement, Position, Preferences, SnoozeMinutes, Volume,
+    AlarmSound, NormalPlacement, Position, Preferences, SnoozeMinutes, Volume,
 };
 
 const VERSION: u32 = 1;
@@ -34,13 +34,14 @@ struct Document {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct WindowRecord {
+    /// Written by versions with a widget mode, which counts as pinned.
+    #[serde(skip_serializing)]
     widget_mode: bool,
+    pinned: bool,
     position: Option<[f32; 2]>,
     size: Option<[f32; 2]>,
     maximised: bool,
-    widget_position: Option<[f32; 2]>,
     position_pixels_per_point: Option<f32>,
-    widget_pixels_per_point: Option<f32>,
     /// Missing in v0.2 files.
     snooze_minutes: Option<u32>,
     /// Missing in v1.0 files.
@@ -266,11 +267,7 @@ fn countdown(record: Record, now: Now) -> Result<Countdown, LoadWarning> {
 
 fn preferences(record: WindowRecord) -> Preferences {
     Preferences {
-        mode: if record.widget_mode {
-            Mode::Widget
-        } else {
-            Mode::Normal
-        },
+        pinned: record.pinned || record.widget_mode,
         normal: NormalPlacement {
             position: record.position.map(|points| Position {
                 points,
@@ -279,10 +276,6 @@ fn preferences(record: WindowRecord) -> Preferences {
             size: record.size,
             maximised: record.maximised,
         },
-        widget: record.widget_position.map(|points| Position {
-            points,
-            pixels_per_point: valid_scale(record.widget_pixels_per_point),
-        }),
         snooze: record
             .snooze_minutes
             .map_or_else(SnoozeMinutes::default, SnoozeMinutes::new),
@@ -299,15 +292,13 @@ fn valid_scale(scale: Option<f32>) -> Option<f32> {
 
 fn window_record(window: &Preferences) -> WindowRecord {
     let position = window.normal.position;
-    let widget = window.widget;
     WindowRecord {
-        widget_mode: window.mode == Mode::Widget,
+        widget_mode: false,
+        pinned: window.pinned,
         position: position.map(|position| position.points),
         size: window.normal.size,
         maximised: window.normal.maximised,
-        widget_position: widget.map(|position| position.points),
         position_pixels_per_point: position.and_then(|position| position.pixels_per_point),
-        widget_pixels_per_point: widget.and_then(|position| position.pixels_per_point),
         snooze_minutes: Some(window.snooze.get()),
         alarm_sound: Some(window.sound.get().into()),
         volume: Some(window.volume.get().into()),
@@ -357,9 +348,7 @@ pub mod tests {
     use super::*;
     use crate::domain::countdown::Countdown;
     use crate::domain::list::Spec;
-    use crate::domain::window::{
-        AlarmSound, Mode, NormalPlacement, Position, SnoozeMinutes, Volume,
-    };
+    use crate::domain::window::{AlarmSound, NormalPlacement, Position, SnoozeMinutes, Volume};
 
     /// A directory of its own for each test, removed on drop.
     pub struct TempDir(PathBuf);
@@ -616,13 +605,12 @@ pub mod tests {
         let dir = TempDir::new("window");
         let storage = Storage::new(dir.file());
         let prefs = Preferences {
-            mode: Mode::Widget,
             normal: NormalPlacement {
                 position: Some(Position::new([100.0, 80.0], 1.5)),
                 size: Some([500.0, 600.0]),
                 maximised: true,
             },
-            widget: Some(Position::new([1500.0, 40.0], 2.0)),
+            pinned: true,
             snooze: SnoozeMinutes::default(),
             sound: AlarmSound::default(),
             volume: Volume::default(),
@@ -631,6 +619,25 @@ pub mod tests {
         storage.save(&sample(start()), &prefs).unwrap();
 
         assert_eq!(storage.load(start()).window, prefs);
+    }
+
+    #[test]
+    fn a_widget_saved_by_an_older_version_loads_pinned() {
+        let dir = TempDir::new("legacy-pin");
+        let old = r#"{"version":1,"countdowns":[],"window":{"widget_mode":true}}"#;
+        fs::write(dir.file(), old).unwrap();
+
+        let loaded = Storage::new(dir.file()).load(start());
+
+        assert!(loaded.window.pinned);
+    }
+
+    #[test]
+    fn unpinned_is_the_default() {
+        let dir = TempDir::new("unpinned");
+        fs::write(dir.file(), r#"{"version":1,"countdowns":[],"window":{}}"#).unwrap();
+
+        assert!(!Storage::new(dir.file()).load(start()).window.pinned);
     }
 
     #[test]
@@ -648,7 +655,7 @@ pub mod tests {
     fn position_without_scale_loads_unscaled() {
         let dir = TempDir::new("unscaled");
         let old = r#"{"version":1,"countdowns":[],"window":{"position":[100.0,80.0],
-            "widget_position":[1500.0,40.0],"widget_pixels_per_point":0.0}}"#;
+            "position_pixels_per_point":0.0}}"#;
         fs::write(dir.file(), old).unwrap();
 
         let loaded = Storage::new(dir.file()).load(start());
@@ -661,7 +668,6 @@ pub mod tests {
             })
         };
         assert_eq!(loaded.window.normal.position, unscaled([100.0, 80.0]));
-        assert_eq!(loaded.window.widget, unscaled([1500.0, 40.0]));
     }
 
     #[test]
@@ -750,7 +756,7 @@ pub mod tests {
 
         assert_eq!(loaded.warning, None);
         assert!(loaded.countdowns.get(1).is_some());
-        assert_eq!(loaded.window.mode, Mode::Widget);
+        assert!(loaded.window.pinned);
         // only unreleased builds wrote it there; not migrated
         assert_eq!(loaded.window.snooze.get(), 5);
     }

@@ -2,9 +2,7 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, ComboBox, Id, Modal, Slider};
-
-use crate::domain::window::{AlarmSound, Volume};
+use crate::domain::window::AlarmSound;
 use crate::platform::{self, Autostart};
 use crate::update::{Status, UpdateError};
 
@@ -18,19 +16,6 @@ pub struct Panel {
     pub custom: bool,
     /// The user's own file always plays at full volume.
     pub full_volume: bool,
-}
-
-pub enum SettingsAction {
-    Autostart(bool),
-    Sound(AlarmSound),
-    Preview,
-    /// The slider has moved. `released` once it is let go.
-    Volume {
-        volume: Volume,
-        released: bool,
-    },
-    CheckUpdate,
-    Close,
 }
 
 #[derive(Default)]
@@ -50,7 +35,6 @@ impl Settings {
         }
     }
 
-    #[cfg(test)]
     pub fn panel(&self) -> Option<&Panel> {
         self.panel.as_ref()
     }
@@ -87,110 +71,9 @@ impl Settings {
             panel.autostart = Some(autostart.is_enabled());
         }
     }
-
-    /// Draws the panel if it is open. `update` is `None` if this copy cannot
-    /// update itself.
-    pub fn show(
-        &self,
-        ctx: &egui::Context,
-        sound: AlarmSound,
-        volume: Volume,
-        update: Option<Status>,
-    ) -> Option<SettingsAction> {
-        let panel = self.panel.as_ref()?;
-        let mut action = None;
-        let modal = Modal::new(Id::unique("settings")).show(ctx, |ui| {
-            ui.set_width(280.0);
-            ui.heading("Ajustes");
-
-            let mut enabled = panel.autostart.unwrap_or(false);
-            let checkbox = egui::Checkbox::new(&mut enabled, "Iniciar con Windows");
-            if ui
-                .add_enabled(panel.autostart.is_some(), checkbox)
-                .changed()
-            {
-                action = Some(SettingsAction::Autostart(enabled));
-            }
-            if panel.failed {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    "No se ha podido cambiar el inicio con Windows.",
-                );
-            }
-
-            ui.separator();
-            ui.label("Sonido de la alarma");
-            ui.horizontal(|ui| {
-                let mut chosen = sound;
-                ComboBox::from_id_salt("sound")
-                    .selected_text(label(sound, panel.custom))
-                    .show_ui(ui, |ui| {
-                        for option in sound_options(panel.custom) {
-                            let text = label(option, panel.custom);
-                            ui.selectable_value(&mut chosen, option, text);
-                        }
-                    });
-                if chosen != sound {
-                    action = Some(SettingsAction::Sound(chosen));
-                }
-                if ui.button("Probar").clicked() {
-                    action = Some(SettingsAction::Preview);
-                }
-            });
-            ui.label("Volumen");
-            let mut percent = volume.get();
-            let slider = ui.add(Slider::new(&mut percent, Volume::MIN..=Volume::MAX).suffix(" %"));
-            if slider.changed() || slider.drag_stopped() {
-                action = Some(SettingsAction::Volume {
-                    volume: Volume::new(percent.into()),
-                    released: !slider.dragged(),
-                });
-            }
-            if sound == AlarmSound::CUSTOM && panel.custom && panel.full_volume {
-                ui.weak(
-                    "Este archivo suena siempre al 100 %. \
-                     El volumen solo se aplica a archivos WAV de 16 bits de hasta 16 MB.",
-                );
-            }
-
-            ui.separator();
-            ui.label(concat!("Versión ", env!("CARGO_PKG_VERSION")));
-            let idle = update.is_some_and(|status| {
-                !matches!(
-                    status,
-                    Status::Checking | Status::Downloading | Status::Ready
-                )
-            });
-            let search = egui::Button::new("Buscar actualizaciones");
-            if ui.add_enabled(idle, search).clicked() {
-                action = Some(SettingsAction::CheckUpdate);
-            }
-            match update {
-                Some(Status::Failed(error)) => {
-                    ui.colored_label(ui.visuals().error_fg_color, failure(error));
-                }
-                Some(status) => {
-                    if let Some(text) = progress(status) {
-                        ui.label(text);
-                    }
-                }
-                None => {}
-            }
-
-            ui.separator();
-            if ui.button("Cerrar").clicked() {
-                action = Some(SettingsAction::Close);
-            }
-        });
-
-        if modal.should_close() {
-            action = Some(SettingsAction::Close);
-        }
-        action
-    }
 }
 
-fn progress(status: Status) -> Option<&'static str> {
+pub fn progress(status: Status) -> Option<&'static str> {
     match status {
         Status::Checking => Some("Buscando actualizaciones…"),
         Status::UpToDate => Some("Ya tienes la última versión."),
@@ -200,7 +83,7 @@ fn progress(status: Status) -> Option<&'static str> {
     }
 }
 
-fn failure(error: UpdateError) -> &'static str {
+pub fn failure(error: UpdateError) -> &'static str {
     match error {
         UpdateError::Network => "No se ha podido conectar con GitHub.",
         UpdateError::Invalid => "La última versión publicada no se puede instalar.",
@@ -210,13 +93,13 @@ fn failure(error: UpdateError) -> &'static str {
 }
 
 /// The sounds that can be chosen.
-fn sound_options(custom: bool) -> impl Iterator<Item = AlarmSound> {
+pub fn sound_options(custom: bool) -> impl Iterator<Item = AlarmSound> {
     (AlarmSound::MIN..=AlarmSound::MAX)
         .map(|number| AlarmSound::new(number.into()))
         .chain(custom.then_some(AlarmSound::CUSTOM))
 }
 
-fn label(sound: AlarmSound, custom: bool) -> String {
+pub fn label(sound: AlarmSound, custom: bool) -> String {
     match (sound == AlarmSound::CUSTOM, custom) {
         (false, _) => format!("Alarma {}", sound.get()),
         (true, true) => "Personalizada".to_owned(),

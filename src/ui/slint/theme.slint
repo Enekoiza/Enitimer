@@ -1,0 +1,32 @@
+// Colours, type and sizes of the design: dark and light, following the system.
+
+import { Palette } from "std-widgets.slint";
+import "../../../assets/fonts/IBMPlexSans-Regular.ttf";
+import "../../../assets/fonts/IBMPlexSans-Medium.ttf";
+import "../../../assets/fonts/IBMPlexSans-SemiBold.ttf";
+import "../../../assets/fonts/IBMPlexMono-Regular.ttf";
+import "../../../assets/fonts/IBMPlexMono-Medium.ttf";
+
+export global Theme {
+    out property <bool> dark: Palette.color-scheme != ColorScheme.light;
+
+    out property <color> bg: dark ? #161719 : #F3F2EF;
+    out property <color> raised: dark ? #1E1F22 : #FFFFFF;
+    out property <color> border: dark ? #2B2D31 : #DEDCD7;
+    out property <color> text: dark ? #ECEAE6 : #1C1C1B;
+    out property <color> muted: dark ? #9C9A95 : #66645F;
+    out property <color> hover: dark ? #26282C : #E7E5E1;
+    out property <color> accent: dark ? #E5A13A : #B86E0A;
+    out property <color> primary-bg: dark ? #ECEAE6 : #1C1C1B;
+    out property <color> primary-text: dark ? #161719 : #FFFFFF;
+    out property <color> overlay: dark ? #08080A99 : #1C1C1B3D;
+    out property <color> input-bg: dark ? #161719 : #FFFFFF;
+    out property <color> seg-bg: dark ? #161719 : #EFEEEA;
+    out property <color> seg-sel: dark ? #2E3034 : #FFFFFF;
+    out property <color> shadow: dark ? #00000073 : #00000024;
+    out property <color> danger: dark ? #F0705F : #C42B1C;
+    out property <color> close-hover: #C42B1C;
+
+    out property <string> sans: "IBM Plex Sans";
+    out property <string> mono: "IBM Plex Mono";
+}
