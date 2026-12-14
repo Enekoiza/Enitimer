@@ -3,13 +3,6 @@
 
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode {
-    #[default]
-    Normal,
-    Widget,
-}
-
 /// A window's top-left corner in logical points, with the pixels per point
 /// of the monitor it was on, which fixes where it is in physical pixels.
 /// The scale is `None` for positions saved before it was recorded.
@@ -31,14 +24,6 @@ impl Position {
     pub fn pixels(self, current: f32) -> [f32; 2] {
         let scale = self.pixels_per_point.unwrap_or(current);
         self.points.map(|point| point * scale)
-    }
-
-    /// The same physical place in points of a window whose scale is `current`.
-    pub fn points_at(self, current: f32) -> [f32; 2] {
-        match self.pixels_per_point {
-            Some(scale) => self.points.map(|point| point * scale / current),
-            None => self.points,
-        }
     }
 }
 
@@ -132,10 +117,9 @@ impl Default for Volume {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Preferences {
-    pub mode: Mode,
     pub normal: NormalPlacement,
-    /// The widget's position; its size follows its content.
-    pub widget: Option<Position>,
+    /// The window stays on top of the others.
+    pub pinned: bool,
     /// The last snooze length chosen.
     pub snooze: SnoozeMinutes,
     pub sound: AlarmSound,
@@ -149,7 +133,6 @@ impl Preferences {
     pub fn discard_offscreen(&mut self, pixels_per_point: f32, visible: impl Fn([f32; 2]) -> bool) {
         let reachable = |position: &Position| visible(position.pixels(pixels_per_point));
         self.normal.position = self.normal.position.filter(reachable);
-        self.widget = self.widget.filter(reachable);
     }
 }
 
@@ -160,13 +143,12 @@ mod tests {
     #[test]
     fn offscreen_position_is_discarded() {
         let mut prefs = Preferences {
-            mode: Mode::Widget,
             normal: NormalPlacement {
                 position: Some(Position::new([-5000.0, 0.0], 1.0)),
                 size: Some([500.0, 600.0]),
                 maximised: false,
             },
-            widget: Some(Position::new([100.0, 100.0], 1.0)),
+            pinned: false,
             snooze: SnoozeMinutes::default(),
             sound: AlarmSound::default(),
             volume: Volume::default(),
@@ -176,7 +158,17 @@ mod tests {
 
         assert_eq!(prefs.normal.position, None);
         assert_eq!(prefs.normal.size, Some([500.0, 600.0]));
-        assert_eq!(prefs.widget, Some(Position::new([100.0, 100.0], 1.0)));
+    }
+
+    fn placed_at(position: Position) -> Preferences {
+        Preferences {
+            normal: NormalPlacement {
+                position: Some(position),
+                size: None,
+                maximised: false,
+            },
+            ..Preferences::default()
+        }
     }
 
     #[test]
@@ -185,37 +177,27 @@ mod tests {
             points: [1000.0, 0.0],
             pixels_per_point: None,
         };
-        let mut prefs = Preferences {
-            mode: Mode::Widget,
-            normal: NormalPlacement {
-                position: Some(unscaled),
-                size: None,
-                maximised: false,
-            },
-            widget: Some(Position::new([1000.0, 0.0], 2.0)),
-            snooze: SnoozeMinutes::default(),
-            sound: AlarmSound::default(),
-            volume: Volume::default(),
-        };
+        let scaled = Position::new([1000.0, 0.0], 2.0);
+        let mut prefs = placed_at(scaled);
+        let mut old = placed_at(unscaled);
 
         prefs.discard_offscreen(1.0, |[x, _]| x < 1500.0);
+        old.discard_offscreen(1.0, |[x, _]| x < 1500.0);
 
-        assert_eq!(prefs.widget, None, "2000 px");
-        assert_eq!(prefs.normal.position, Some(unscaled));
+        assert_eq!(prefs.normal.position, None, "2000 px");
+        assert_eq!(old.normal.position, Some(unscaled), "1000 px at this scale");
     }
 
     #[test]
-    fn position_keeps_its_physical_place() {
+    fn position_is_in_physical_pixels() {
         let position = Position::new([1000.0, 500.0], 2.0);
-
-        assert_eq!(position.points_at(1.0), [2000.0, 1000.0]);
-        assert_eq!(position.points_at(2.0), [1000.0, 500.0]);
+        assert_eq!(position.pixels(1.0), [2000.0, 1000.0]);
 
         let unscaled = Position {
             pixels_per_point: None,
             ..position
         };
-        assert_eq!(unscaled.points_at(1.5), [1000.0, 500.0]);
+        assert_eq!(unscaled.pixels(1.5), [1500.0, 750.0]);
     }
 
     #[test]

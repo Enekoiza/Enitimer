@@ -1,6 +1,6 @@
 # EniTimer
 
-Countdown and alarm app for Windows and macOS, written in Rust with eframe/egui.
+Countdown and alarm app for Windows and macOS, written in Rust with Slint.
 
 ## Commands
 

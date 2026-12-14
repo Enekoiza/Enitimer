@@ -1,9 +1,9 @@
 //! Which parts of the desktop can be seen.
 
-use windows_sys::Win32::Foundation::{POINT, RECT};
+use slint::winit_030::winit::window::Window;
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, MonitorFromRect,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
 };
 
 /// Enough of a window's top-left corner to grab it, in physical pixels.
@@ -26,24 +26,33 @@ fn handle(left: i32, top: i32) -> RECT {
     }
 }
 
-/// Usable part (without the taskbar) of the monitor nearest to `near`, or of
-/// the primary monitor when `near` is `None`. `[left, top, right, bottom]`
-/// in physical pixels of the virtual desktop.
-pub fn work_area(near: Option<[i32; 4]>) -> Option<[i32; 4]> {
-    let monitor = match near {
-        Some([left, top, right, bottom]) => {
-            let rect = RECT {
-                left,
-                top,
-                right,
-                bottom,
-            };
-            // SAFETY: `rect` is a valid rectangle that outlives the call.
-            unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) }
-        }
-        // SAFETY: the point is passed by value.
-        None => unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) },
+/// The part of the monitor nearest to `window` that is not taken by the
+/// taskbar, as `[left, top, right, bottom]` in the points of the window.
+pub fn work_area(window: &Window) -> Option<[f32; 4]> {
+    let position = window.outer_position().ok()?;
+    let size = window.outer_size();
+    let near = [
+        position.x,
+        position.y,
+        position.x.saturating_add(i32::try_from(size.width).ok()?),
+        position.y.saturating_add(i32::try_from(size.height).ok()?),
+    ];
+    let scale = window.scale_factor() as f32;
+    physical_work_area(near).map(|edge| edge.map(|pixels| pixels as f32 / scale))
+}
+
+/// Usable part (without the taskbar) of the monitor nearest to `near`.
+/// `[left, top, right, bottom]` in physical pixels of the virtual desktop.
+fn physical_work_area(near: [i32; 4]) -> Option<[i32; 4]> {
+    let [left, top, right, bottom] = near;
+    let rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
     };
+    // SAFETY: `rect` is a valid rectangle that outlives the call.
+    let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
     if monitor.is_null() {
         return None;
     }
@@ -92,14 +101,12 @@ mod tests {
 
     #[test]
     fn work_area_of_nearest_monitor() {
-        let primary = work_area(None);
-        assert!(primary.is_some() || monitor_count() == 0);
-        // A monitor is nearest to anywhere exactly when there is a primary one.
-        let far = work_area(Some([-100_000, -100_000, -99_900, -99_970]));
-        assert_eq!(far.is_some(), primary.is_some());
-        if let Some(area @ [left, top, right, bottom]) = primary {
+        // A monitor is nearest to anywhere exactly when there is one.
+        let far = physical_work_area([-100_000, -100_000, -99_900, -99_970]);
+        assert_eq!(far.is_some(), monitor_count() > 0);
+        if let Some(area @ [left, top, right, bottom]) = far {
             assert!(left < right && top < bottom);
-            assert_eq!(work_area(Some(area)), Some(area));
+            assert_eq!(physical_work_area(area), Some(area));
             assert!(is_on_screen(left, top));
         }
     }
