@@ -41,8 +41,6 @@ const CUSTOM_SOUND_FILE: &str = "alarm.wav";
 const NAME_LIMIT: usize = 60;
 /// Room for the buttons the system draws in the corner of the title bar.
 const MACOS_BUTTONS: f32 = 64.0;
-/// The alert's size in logical pixels, fixed by its min and max size in `main.slint`.
-const ALERT_SIZE: [f32; 2] = [400.0, 240.0];
 
 thread_local! {
     /// What the background threads ask the interface thread to run.
@@ -330,14 +328,24 @@ fn bring_to_front(alert: &AlertWindow) {
 }
 
 /// Puts the alert in the middle of the usable part of its screen, as the
-/// system would otherwise leave it near a corner on Windows.
-fn centre(alert: &AlertWindow) {
+/// system would otherwise leave it near a corner on Windows. `false` if the
+/// system did not say where that is.
+fn centre(alert: &AlertWindow) -> bool {
     let window = alert.window();
-    let Some(area) = window.with_winit_window(platform::work_area).flatten() else {
-        return;
-    };
-    let at = placement::centred(area, ALERT_SIZE);
+    let at = window
+        .with_winit_window(|w| {
+            platform::work_area(w).map(|area| placement::centred(area, outer_size(w)))
+        })
+        .flatten();
+    let Some(at) = at else { return false };
     window.set_position(LogicalPosition::new(at[0], at[1]));
+    true
+}
+
+/// The size of `window` with its frame, in logical points, as `set_position` places the frame.
+fn outer_size(window: &winit::window::Window) -> [f32; 2] {
+    let size = window.outer_size().to_logical::<f32>(window.scale_factor());
+    [size.width, size.height]
 }
 
 /// Puts `rows` into `model`, changing only what differs when the length is the
@@ -428,8 +436,12 @@ impl Inner {
         if !self.alert_shown {
             self.alert_shown = true;
             alert.set_snooze_minutes(self.state.window().snooze.get() as i32);
+            // Placed while hidden, so it never shows first where the system put it.
+            let placed = centre(alert);
             let _ = alert.show();
-            centre(alert);
+            if !placed {
+                centre(alert);
+            }
             bring_to_front(alert);
         } else if expired {
             bring_to_front(alert);
@@ -567,17 +579,13 @@ impl Inner {
     /// Puts the window against the top right of the usable part of its screen.
     fn move_to_corner(&mut self, main: &MainWindow, _: &AlertWindow) {
         let window = main.window();
-        let area = window.with_winit_window(platform::work_area).flatten();
-        let Some(area) = area else {
-            return;
-        };
-        let scale = window.scale_factor();
-        let size = window.size();
-        let at = placement::top_right(
-            area,
-            [size.width as f32 / scale, size.height as f32 / scale],
-            placement::MARGIN,
-        );
+        let at = window
+            .with_winit_window(|w| {
+                platform::work_area(w)
+                    .map(|area| placement::top_right(area, outer_size(w), placement::MARGIN))
+            })
+            .flatten();
+        let Some(at) = at else { return };
         window.set_position(LogicalPosition::new(at[0], at[1]));
     }
 
