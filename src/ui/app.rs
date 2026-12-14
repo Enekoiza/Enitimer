@@ -9,8 +9,8 @@ use std::time::Duration;
 use jiff::tz::TimeZone;
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Model, ModelRc, PhysicalPosition, Timer, TimerMode,
-    VecModel, Weak,
+    CloseRequestResponse, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalPosition,
+    Timer, TimerMode, VecModel, Weak,
 };
 
 use crate::alarm::{Alarm, Notices};
@@ -21,6 +21,7 @@ use crate::platform;
 use crate::scheduler::Scheduler;
 use crate::storage::Storage;
 use crate::ui::form::Form;
+use crate::ui::placement;
 use crate::ui::settings::{self, Settings};
 use crate::ui::settle::Settle;
 use crate::ui::state::AppState;
@@ -259,6 +260,7 @@ fn wire_main(main: &MainWindow, handle: &Handle) {
     connect!(handle, main.on_delete_confirmed, || confirm_delete);
     connect!(handle, main.on_delete_cancelled, || cancel_delete);
     connect!(handle, main.on_toggle_pin, || toggle_pin);
+    connect!(handle, main.on_move_to_corner, || move_to_corner);
     connect!(handle, main.on_open_settings, || open_settings);
     connect!(handle, main.on_close_settings, || close_settings);
     connect!(handle, main.on_autostart_toggled, |enabled| set_autostart);
@@ -530,6 +532,23 @@ impl Inner {
         let pinned = self.state.window().pinned;
         self.state.set_pinned(!pinned);
         self.changed(main);
+    }
+
+    /// Puts the window against the top right of the usable part of its screen.
+    fn move_to_corner(&mut self, main: &MainWindow, _: &AlertWindow) {
+        let window = main.window();
+        let area = window.with_winit_window(platform::work_area).flatten();
+        let Some(area) = area else {
+            return;
+        };
+        let scale = window.scale_factor();
+        let size = window.size();
+        let at = placement::top_right(
+            area,
+            [size.width as f32 / scale, size.height as f32 / scale],
+            placement::MARGIN,
+        );
+        window.set_position(LogicalPosition::new(at[0], at[1]));
     }
 
     // The form.

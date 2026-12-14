@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod form;
+pub mod placement;
 pub mod settings;
 pub mod settle;
 pub mod state;

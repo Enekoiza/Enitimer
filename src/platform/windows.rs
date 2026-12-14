@@ -11,7 +11,7 @@ mod sound;
 
 pub use autostart::{Autostart, FLAG as AUTOSTART_FLAG, RunKey};
 pub use instance::{SingleInstance, WAIT_FOR_WINDOW, listen_for_show, show_running_copy};
-pub use monitor::is_on_screen;
+pub use monitor::{is_on_screen, work_area};
 pub use notification::Toasts;
 pub use session::is_session_locked;
 pub use sound::{SystemSound, follows_volume, is_playable};

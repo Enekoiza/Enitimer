@@ -161,6 +161,7 @@ export component MainWindow inherits Window {
     in property <length> leading-inset: 0px;
 
     callback toggle-pin();
+    callback move-to-corner();
     callback minimise();
     callback close-window();
     callback drag();
@@ -306,6 +307,12 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                IconButton {
+                    icon: @image-url("../../../assets/icons/chevrons-right.svg");
+                    icon-size: 16px;
+                    label: "Llevar a la esquina superior derecha";
+                    clicked => { root.move-to-corner(); }
+                }
                 IconButton {
                     icon: root.pinned
                         ? @image-url("../../../assets/icons/pin-filled.svg")
