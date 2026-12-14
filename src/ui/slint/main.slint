@@ -150,6 +150,7 @@ export component MainWindow inherits Window {
     no-frame: root.custom-chrome;
     always-on-top: root.pinned;
     default-font-family: Theme.sans;
+    forward-focus: keys;
 
     // What the window shows.
     in property <[RowData]> rows;
@@ -218,7 +219,8 @@ export component MainWindow inherits Window {
     callback volume-released();
     callback check-update();
 
-    FocusScope {
+    keys := FocusScope {
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 if (root.delete-name != "") {
@@ -236,428 +238,429 @@ export component MainWindow inherits Window {
             }
             return reject;
         }
-    }
-
-    VerticalLayout {
-        header := Rectangle {
-            height: 44px;
-            // Dragging the window by its header, where there is no system bar.
-            if root.custom-chrome: TouchArea {
-                pointer-event(event) => {
-                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                        root.drag();
+        VerticalLayout {
+            header := Rectangle {
+                height: 44px;
+                // Dragging the window by its header, where there is no system bar.
+                if root.custom-chrome: TouchArea {
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            root.drag();
+                        }
                     }
                 }
-            }
-            HorizontalLayout {
-                padding-left: 14px + root.leading-inset;
-                padding-right: 6px;
-                spacing: 2px;
+                HorizontalLayout {
+                    padding-left: 14px + root.leading-inset;
+                    padding-right: 6px;
+                    spacing: 2px;
 
-                Text {
-                    text: "Timers";
-                    color: Theme.text;
+                    Text {
+                        text: "Timers";
+                        color: Theme.text;
+                        font-family: Theme.sans;
+                        font-size: 13px;
+                        font-weight: 600;
+                        letter-spacing: 0.13px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                    }
+
+                    Rectangle {
+                        width: add.preferred-width + 6px;
+                        add := Rectangle {
+                            width: self.preferred-width;
+                            height: 28px;
+                            preferred-width: 10px + 14px + 6px + plus-label.preferred-width + 8px;
+                            border-radius: 6px;
+                            background: Theme.primary-bg;
+                            opacity: add-touch.has-hover ? 0.88 : 1.0;
+                            accessible-role: button;
+                            accessible-label: "Nuevo";
+                            accessible-action-default => { root.new-countdown(); }
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 10px;
+                                spacing: 6px;
+                                alignment: center;
+                                Image {
+                                    source: @image-url("../../../assets/icons/plus.svg");
+                                    width: 14px;
+                                    height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                    colorize: Theme.primary-text;
+                                }
+                                plus-label := Text {
+                                    text: "Nuevo";
+                                    color: Theme.primary-text;
+                                    font-family: Theme.sans;
+                                    font-size: 13px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            add-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.new-countdown(); }
+                            }
+                        }
+                    }
+
+                    IconButton {
+                        icon: @image-url("../../../assets/icons/chevrons-right.svg");
+                        icon-size: 16px;
+                        label: "Llevar a la esquina superior derecha";
+                        clicked => { root.move-to-corner(); }
+                    }
+                    IconButton {
+                        icon: root.pinned
+                            ? @image-url("../../../assets/icons/pin-filled.svg")
+                            : @image-url("../../../assets/icons/pin.svg");
+                        icon-size: 16px;
+                        label: "Fijar al escritorio";
+                        active: root.pinned;
+                        clicked => { root.toggle-pin(); }
+                    }
+                    IconButton {
+                        icon: @image-url("../../../assets/icons/gear.svg");
+                        icon-size: 16px;
+                        label: "Ajustes";
+                        clicked => { root.open-settings(); }
+                    }
+                    if root.custom-chrome: Rectangle {
+                        width: 1px + 8px;
+                        Rectangle {
+                            x: 4px;
+                            y: (parent.height - self.height) / 2;
+                            width: 1px;
+                            height: 18px;
+                            background: Theme.border;
+                        }
+                    }
+                    if root.custom-chrome: IconButton {
+                        icon: @image-url("../../../assets/icons/minus.svg");
+                        label: "Minimizar";
+                        clicked => { root.minimise(); }
+                    }
+                    if root.custom-chrome: IconButton {
+                        icon: @image-url("../../../assets/icons/close.svg");
+                        label: "Cerrar";
+                        danger: true;
+                        clicked => { root.close-window(); }
+                    }
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Theme.border;
+                }
+            }
+
+            if root.message != "": Rectangle {
+                height: msg.preferred-height + 16px;
+                background: Theme.raised;
+                msg := Text {
+                    x: 14px;
+                    width: parent.width - 28px;
+                    text: root.message;
+                    color: Theme.accent;
                     font-family: Theme.sans;
-                    font-size: 13px;
-                    font-weight: 600;
-                    letter-spacing: 0.13px;
+                    font-size: 12px;
+                    wrap: word-wrap;
                     vertical-alignment: center;
-                    horizontal-stretch: 1;
                     accessible-role: text;
                 }
-
-                Rectangle {
-                    width: add.preferred-width + 6px;
-                    add := Rectangle {
-                        width: self.preferred-width;
-                        height: 28px;
-                        preferred-width: 10px + 14px + 6px + plus-label.preferred-width + 8px;
-                        border-radius: 6px;
-                        background: Theme.primary-bg;
-                        opacity: add-touch.has-hover ? 0.88 : 1.0;
-                        accessible-role: button;
-                        accessible-label: "Nuevo";
-                        accessible-action-default => { root.new-countdown(); }
-
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 10px;
-                            spacing: 6px;
-                            alignment: center;
-                            Image {
-                                source: @image-url("../../../assets/icons/plus.svg");
-                                width: 14px;
-                                height: 14px;
-                                y: (parent.height - self.height) / 2;
-                                colorize: Theme.primary-text;
-                            }
-                            plus-label := Text {
-                                text: "Nuevo";
-                                color: Theme.primary-text;
-                                font-family: Theme.sans;
-                                font-size: 13px;
-                                font-weight: 500;
-                                vertical-alignment: center;
-                            }
-                        }
-                        add-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.new-countdown(); }
-                        }
-                    }
-                }
-
-                IconButton {
-                    icon: @image-url("../../../assets/icons/chevrons-right.svg");
-                    icon-size: 16px;
-                    label: "Llevar a la esquina superior derecha";
-                    clicked => { root.move-to-corner(); }
-                }
-                IconButton {
-                    icon: root.pinned
-                        ? @image-url("../../../assets/icons/pin-filled.svg")
-                        : @image-url("../../../assets/icons/pin.svg");
-                    icon-size: 16px;
-                    label: "Fijar al escritorio";
-                    active: root.pinned;
-                    clicked => { root.toggle-pin(); }
-                }
-                IconButton {
-                    icon: @image-url("../../../assets/icons/gear.svg");
-                    icon-size: 16px;
-                    label: "Ajustes";
-                    clicked => { root.open-settings(); }
-                }
-                if root.custom-chrome: Rectangle {
-                    width: 1px + 8px;
-                    Rectangle {
-                        x: 4px;
-                        y: (parent.height - self.height) / 2;
-                        width: 1px;
-                        height: 18px;
-                        background: Theme.border;
-                    }
-                }
-                if root.custom-chrome: IconButton {
-                    icon: @image-url("../../../assets/icons/minus.svg");
-                    label: "Minimizar";
-                    clicked => { root.minimise(); }
-                }
-                if root.custom-chrome: IconButton {
-                    icon: @image-url("../../../assets/icons/close.svg");
-                    label: "Cerrar";
-                    danger: true;
-                    clicked => { root.close-window(); }
-                }
             }
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                background: Theme.border;
+
+            if root.rows.length == 0: Text {
+                text: "No hay ninguna cuenta atrás.\nPulsa «Nuevo» para crear una.";
+                color: Theme.muted;
+                font-family: Theme.sans;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                vertical-stretch: 1;
+            }
+            if root.rows.length > 0: ListView {
+                vertical-stretch: 1;
+                for row in root.rows: RowItem {
+                    data: row;
+                    act => { root.row-action(row.id, row.action); }
+                    restart => { root.row-restart(row.id); }
+                    stop => { root.row-stop(row.id); }
+                    edit => { root.row-edit(row.id); }
+                    delete => { root.row-delete(row.id); }
+                }
             }
         }
 
-        if root.message != "": Rectangle {
-            height: msg.preferred-height + 16px;
-            background: Theme.raised;
-            msg := Text {
-                x: 14px;
-                width: parent.width - 28px;
-                text: root.message;
-                color: Theme.accent;
+        // The form.
+        if root.form-open: Modal {
+            x: 0px;
+            y: 44px;
+            width: root.width;
+            height: root.height - 44px;
+            heading: root.form-editing ? "Editar timer" : "Nuevo timer";
+
+            init => { name-field.focus-input(); }
+
+            // The kind of an existing countdown is fixed.
+            Segmented {
+                first: "Temporizador";
+                second: "Fecha";
+                second-selected <=> root.form-is-date;
+                enabled: !root.form-editing;
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Nombre";
+                    color: Theme.muted;
+                    font-family: Theme.sans;
+                    font-size: 12px;
+                    font-weight: 500;
+                }
+                name-field := Field {
+                    text <=> root.form-name;
+                    placeholder: "Ej. Pomodoro";
+                    label: "Nombre";
+                    accepted => { root.form-accepted(); }
+                }
+            }
+
+            if !root.form-is-date: VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Duración";
+                    color: Theme.muted;
+                    font-family: Theme.sans;
+                    font-size: 12px;
+                    font-weight: 500;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: stretch;
+                    opacity: root.form-locked ? 0.5 : 1.0;
+                    DurationBox {
+                        text <=> root.form-hours;
+                        unit: "horas";
+                        enabled: !root.form-locked;
+                        accepted => { root.form-accepted(); }
+                    }
+                    Colon {}
+                    DurationBox {
+                        text <=> root.form-minutes;
+                        unit: "minutos";
+                        enabled: !root.form-locked;
+                        accepted => { root.form-accepted(); }
+                    }
+                    Colon {}
+                    DurationBox {
+                        text <=> root.form-seconds;
+                        unit: "segundos";
+                        enabled: !root.form-locked;
+                        accepted => { root.form-accepted(); }
+                    }
+                }
+                if root.form-locked: Text {
+                    text: "Para cambiar la duración, para antes el timer.";
+                    color: Theme.muted;
+                    font-family: Theme.sans;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.form-is-date: VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Fecha y hora";
+                    color: Theme.muted;
+                    font-family: Theme.sans;
+                    font-size: 12px;
+                    font-weight: 500;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Field {
+                        horizontal-stretch: 3;
+                        text <=> root.form-date;
+                        placeholder: "dd/mm/aaaa";
+                        label: "Fecha";
+                        mono: true;
+                        font-size: 13px;
+                        accepted => { root.form-accepted(); }
+                    }
+                    Field {
+                        horizontal-stretch: 2;
+                        text <=> root.form-time;
+                        placeholder: "hh:mm";
+                        label: "Hora";
+                        mono: true;
+                        font-size: 13px;
+                        accepted => { root.form-accepted(); }
+                    }
+                }
+            }
+
+            Check {
+                checked <=> root.form-repeats;
+                text: root.form-is-date
+                    ? (root.form-weekly ? "Repetir cada semana" : "Repetir cada día")
+                    : "Repetir al detener";
+            }
+
+            if root.form-error != "": Text {
+                text: root.form-error;
+                color: Theme.danger;
                 font-family: Theme.sans;
                 font-size: 12px;
                 wrap: word-wrap;
-                vertical-alignment: center;
                 accessible-role: text;
             }
-        }
 
-        if root.rows.length == 0: Text {
-            text: "No hay ninguna cuenta atrás.\nPulsa «Nuevo» para crear una.";
-            color: Theme.muted;
-            font-family: Theme.sans;
-            font-size: 13px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            vertical-stretch: 1;
-        }
-        if root.rows.length > 0: ListView {
-            vertical-stretch: 1;
-            for row in root.rows: RowItem {
-                data: row;
-                act => { root.row-action(row.id, row.action); }
-                restart => { root.row-restart(row.id); }
-                stop => { root.row-stop(row.id); }
-                edit => { root.row-edit(row.id); }
-                delete => { root.row-delete(row.id); }
-            }
-        }
-    }
-
-    // The form.
-    if root.form-open: Modal {
-        x: 0px;
-        y: 44px;
-        width: root.width;
-        height: root.height - 44px;
-        heading: root.form-editing ? "Editar timer" : "Nuevo timer";
-
-        init => { name-field.focus-input(); }
-
-        // The kind of an existing countdown is fixed.
-        Segmented {
-            first: "Temporizador";
-            second: "Fecha";
-            second-selected <=> root.form-is-date;
-            enabled: !root.form-editing;
-        }
-
-        VerticalLayout {
-            spacing: 6px;
-            Text {
-                text: "Nombre";
-                color: Theme.muted;
-                font-family: Theme.sans;
-                font-size: 12px;
-                font-weight: 500;
-            }
-            name-field := Field {
-                text <=> root.form-name;
-                placeholder: "Ej. Pomodoro";
-                label: "Nombre";
-                accepted => { root.form-accepted(); }
-            }
-        }
-
-        if !root.form-is-date: VerticalLayout {
-            spacing: 6px;
-            Text {
-                text: "Duración";
-                color: Theme.muted;
-                font-family: Theme.sans;
-                font-size: 12px;
-                font-weight: 500;
-            }
             HorizontalLayout {
-                spacing: 6px;
-                alignment: stretch;
-                opacity: root.form-locked ? 0.5 : 1.0;
-                DurationBox {
-                    text <=> root.form-hours;
-                    unit: "horas";
-                    enabled: !root.form-locked;
-                    accepted => { root.form-accepted(); }
+                spacing: 8px;
+                padding-top: 2px;
+                alignment: end;
+                DialogButton {
+                    primary: true;
+                    text: root.form-editing ? "Guardar" : "Crear";
+                    clicked => { root.form-accepted(); }
                 }
-                Colon {}
-                DurationBox {
-                    text <=> root.form-minutes;
-                    unit: "minutos";
-                    enabled: !root.form-locked;
-                    accepted => { root.form-accepted(); }
-                }
-                Colon {}
-                DurationBox {
-                    text <=> root.form-seconds;
-                    unit: "segundos";
-                    enabled: !root.form-locked;
-                    accepted => { root.form-accepted(); }
+                DialogButton {
+                    text: "Cancelar";
+                    clicked => { root.form-cancelled(); }
                 }
             }
-            if root.form-locked: Text {
-                text: "Para cambiar la duración, para antes el timer.";
-                color: Theme.muted;
+        }
+
+        // The question before deleting.
+        if root.delete-name != "": Modal {
+            x: 0px;
+            y: 44px;
+            width: root.width;
+            height: root.height - 44px;
+            heading: "¿Borrar «" + root.delete-name + "»?";
+            init => { keys.focus(); }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                DialogButton {
+                    primary: true;
+                    text: "Borrar";
+                    clicked => { root.delete-confirmed(); }
+                }
+                DialogButton {
+                    text: "Cancelar";
+                    clicked => { root.delete-cancelled(); }
+                }
+            }
+        }
+
+        // The settings.
+        if root.settings-open: Modal {
+            x: 0px;
+            y: 44px;
+            width: root.width;
+            height: root.height - 44px;
+            heading: "Ajustes";
+            init => { keys.focus(); }
+
+            Check {
+                text: root.autostart-text;
+                enabled: root.autostart-available;
+                checked <=> root.autostart-on;
+                toggled(on) => { root.autostart-toggled(on); }
+            }
+            if root.autostart-failed: Text {
+                text: "No se ha podido cambiar el inicio automático.";
+                color: Theme.danger;
                 font-family: Theme.sans;
                 font-size: 12px;
                 wrap: word-wrap;
             }
-        }
 
-        if root.form-is-date: VerticalLayout {
-            spacing: 6px;
-            Text {
-                text: "Fecha y hora";
-                color: Theme.muted;
-                font-family: Theme.sans;
-                font-size: 12px;
-                font-weight: 500;
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                Field {
-                    horizontal-stretch: 3;
-                    text <=> root.form-date;
-                    placeholder: "dd/mm/aaaa";
-                    label: "Fecha";
-                    mono: true;
-                    font-size: 13px;
-                    accepted => { root.form-accepted(); }
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Sonido de la alarma";
+                    color: Theme.muted;
+                    font-family: Theme.sans;
+                    font-size: 12px;
+                    font-weight: 500;
                 }
-                Field {
-                    horizontal-stretch: 2;
-                    text <=> root.form-time;
-                    placeholder: "hh:mm";
-                    label: "Hora";
-                    mono: true;
-                    font-size: 13px;
-                    accepted => { root.form-accepted(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ComboBox {
+                        model: root.sounds;
+                        current-index: root.sound-index;
+                        selected(value) => { root.sound-picked(self.current-index); }
+                    }
+                    Button {
+                        text: "Probar";
+                        clicked => { root.preview-sound(); }
+                    }
                 }
             }
-        }
 
-        Check {
-            checked <=> root.form-repeats;
-            text: root.form-is-date
-                ? (root.form-weekly ? "Repetir cada semana" : "Repetir cada día")
-                : "Repetir al detener";
-        }
-
-        if root.form-error != "": Text {
-            text: root.form-error;
-            color: Theme.danger;
-            font-family: Theme.sans;
-            font-size: 12px;
-            wrap: word-wrap;
-            accessible-role: text;
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            padding-top: 2px;
-            alignment: end;
-            DialogButton {
-                primary: true;
-                text: root.form-editing ? "Guardar" : "Crear";
-                clicked => { root.form-accepted(); }
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Volumen: " + root.volume + " %";
+                    color: Theme.muted;
+                    font-family: Theme.sans;
+                    font-size: 12px;
+                    font-weight: 500;
+                }
+                Slider {
+                    minimum: root.volume-min;
+                    maximum: 100;
+                    value: root.volume;
+                    changed(value) => { root.volume-changed(value.round()); }
+                    released(value) => { root.volume-released(); }
+                }
+                if root.volume-note != "": Text {
+                    text: root.volume-note;
+                    color: Theme.muted;
+                    font-family: Theme.sans;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
             }
-            DialogButton {
-                text: "Cancelar";
-                clicked => { root.form-cancelled(); }
-            }
-        }
-    }
 
-    // The question before deleting.
-    if root.delete-name != "": Modal {
-        x: 0px;
-        y: 44px;
-        width: root.width;
-        height: root.height - 44px;
-        heading: "¿Borrar «" + root.delete-name + "»?";
-
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            DialogButton {
-                primary: true;
-                text: "Borrar";
-                clicked => { root.delete-confirmed(); }
-            }
-            DialogButton {
-                text: "Cancelar";
-                clicked => { root.delete-cancelled(); }
-            }
-        }
-    }
-
-    // The settings.
-    if root.settings-open: Modal {
-        x: 0px;
-        y: 44px;
-        width: root.width;
-        height: root.height - 44px;
-        heading: "Ajustes";
-
-        Check {
-            text: root.autostart-text;
-            enabled: root.autostart-available;
-            checked: root.autostart-on;
-            toggled(on) => { root.autostart-toggled(on); }
-        }
-        if root.autostart-failed: Text {
-            text: "No se ha podido cambiar el inicio automático.";
-            color: Theme.danger;
-            font-family: Theme.sans;
-            font-size: 12px;
-            wrap: word-wrap;
-        }
-
-        VerticalLayout {
-            spacing: 6px;
-            Text {
-                text: "Sonido de la alarma";
-                color: Theme.muted;
-                font-family: Theme.sans;
-                font-size: 12px;
-                font-weight: 500;
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                ComboBox {
-                    model: root.sounds;
-                    current-index: root.sound-index;
-                    selected(value) => { root.sound-picked(self.current-index); }
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Versión " + root.version;
+                    color: Theme.muted;
+                    font-family: Theme.sans;
+                    font-size: 12px;
                 }
                 Button {
-                    text: "Probar";
-                    clicked => { root.preview-sound(); }
+                    text: "Buscar actualizaciones";
+                    enabled: root.update-available;
+                    clicked => { root.check-update(); }
+                }
+                if root.update-text != "": Text {
+                    text: root.update-text;
+                    color: root.update-failed ? Theme.danger : Theme.text;
+                    font-family: Theme.sans;
+                    font-size: 12px;
+                    wrap: word-wrap;
                 }
             }
-        }
 
-        VerticalLayout {
-            spacing: 6px;
-            Text {
-                text: "Volumen: " + root.volume + " %";
-                color: Theme.muted;
-                font-family: Theme.sans;
-                font-size: 12px;
-                font-weight: 500;
-            }
-            Slider {
-                minimum: root.volume-min;
-                maximum: 100;
-                value: root.volume;
-                changed(value) => { root.volume-changed(value.round()); }
-                released(value) => { root.volume-released(); }
-            }
-            if root.volume-note != "": Text {
-                text: root.volume-note;
-                color: Theme.muted;
-                font-family: Theme.sans;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-        }
-
-        VerticalLayout {
-            spacing: 6px;
-            Text {
-                text: "Versión " + root.version;
-                color: Theme.muted;
-                font-family: Theme.sans;
-                font-size: 12px;
-            }
-            Button {
-                text: "Buscar actualizaciones";
-                enabled: root.update-available;
-                clicked => { root.check-update(); }
-            }
-            if root.update-text != "": Text {
-                text: root.update-text;
-                color: root.update-failed ? Theme.danger : Theme.text;
-                font-family: Theme.sans;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
-        }
-
-        HorizontalLayout {
-            alignment: end;
-            DialogButton {
-                primary: true;
-                text: "Cerrar";
-                clicked => { root.close-settings(); }
+            HorizontalLayout {
+                alignment: end;
+                DialogButton {
+                    primary: true;
+                    text: "Cerrar";
+                    clicked => { root.close-settings(); }
+                }
             }
         }
     }

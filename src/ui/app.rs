@@ -151,7 +151,7 @@ pub fn run(
     );
     settings.set_custom_sound(custom_sound.clone());
 
-    let tray = Tray::new().ok();
+    let tray = Tray::new().ok().filter(|tray| tray.show().is_ok());
     let inner = Inner {
         state: AppState::load(Storage::default_path(), Now::read()),
         alarm: Alarm::new(Box::new(platform::SystemSound::new(custom_sound))),
@@ -187,7 +187,6 @@ pub fn run(
         tray.on_quit(move || {
             quit.run(|inner, _, _| inner.quit());
         });
-        let _ = tray.show();
     }
 
     // Reached from the timer, and from the background threads through `wake`.
@@ -719,8 +718,9 @@ impl Inner {
         self.alarm.preview(window.sound, window.volume);
     }
 
-    fn change_volume(&mut self, _: &MainWindow, _: &AlertWindow, volume: i32) {
+    fn change_volume(&mut self, main: &MainWindow, _: &AlertWindow, volume: i32) {
         self.state.set_volume(Volume::new(volume.max(0) as u32));
+        main.set_volume(i32::from(self.state.window().volume.get()));
     }
 
     fn save_volume(&mut self, _: &MainWindow, _: &AlertWindow) {
